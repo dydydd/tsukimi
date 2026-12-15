@@ -72,6 +72,10 @@ use tsukimi_mpv::{
     TrackKind,
     VideoFrame,
 };
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 use crate::{
     media::{
@@ -819,7 +823,8 @@ fn transport_row(
         }));
 
     row = row.child(control_button(
-        if paused { "Play" } else { "Pause" },
+        "play-pause",
+        if paused { t("Play") } else { t("Pause") },
         theme,
         cx.listener(|view, _, _, cx| {
             view.toggle_pause();
@@ -846,6 +851,7 @@ fn transport_row(
 
     let speed = format!("{:.2}x", view.state.speed);
     row = row.child(control_button(
+        "speed",
         speed,
         theme,
         cx.listener(|view, _, _, cx| {
@@ -860,7 +866,8 @@ fn transport_row(
 
     if view.state.has_audio_choice() {
         row = row.child(control_button(
-            "Audio",
+            "audio-track",
+            t("Audio"),
             theme,
             cx.listener(|view, _, _, cx| {
                 view.open_menu = if view.open_menu == OpenMenu::AudioTrack {
@@ -875,7 +882,8 @@ fn transport_row(
 
     if view.state.has_subtitles() {
         row = row.child(control_button(
-            "Subs",
+            "subtitle-track",
+            t("Subtitles"),
             theme,
             cx.listener(|view, _, _, cx| {
                 view.open_menu = if view.open_menu == OpenMenu::SubtitleTrack {
@@ -889,7 +897,8 @@ fn transport_row(
     }
 
     row = row.child(control_button(
-        "Fullscreen",
+        "fullscreen",
+        t("Fullscreen"),
         theme,
         cx.listener(|view, _, window, cx| {
             view.toggle_fullscreen(window);
@@ -901,15 +910,17 @@ fn transport_row(
 }
 
 /// A text button in the control row.
+///
+/// `key` names the button for element identity and is never translated, so the
+/// element keeps its state when the locale changes; `label` is what it shows.
 fn control_button(
-    label: impl Into<SharedString>, theme: Theme,
+    key: &'static str, label: impl Into<SharedString>, theme: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label: SharedString = label.into();
     div()
         // Click and hover are only available on a stateful element, hence the id.
-        // The label is unique within the control row.
-        .id(SharedString::from(format!("control-button:{label}")))
+        .id(SharedString::from(format!("control-button:{key}")))
         .px_2()
         .py_1()
         .rounded(px(4.0))
@@ -969,7 +980,8 @@ fn volume_control(
         .items_center()
         .gap_2()
         .child(control_button(
-            if muted { "Muted" } else { "Volume" },
+            "mute",
+            if muted { t("Muted") } else { t("Volume") },
             theme,
             cx.listener(|view, _, _, cx| {
                 view.toggle_mute();
@@ -997,7 +1009,7 @@ fn status_overlay(view: &PlayerView, theme: Theme) -> Option<gpui::AnyElement> {
                         .text_size(px(16.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.text)
-                        .child("Playback failed"),
+                        .child(t("Playback failed")),
                 )
                 .child(
                     div()
@@ -1015,9 +1027,9 @@ fn status_overlay(view: &PlayerView, theme: Theme) -> Option<gpui::AnyElement> {
         // `AnimationExt`, but a spinner is decorative motion the player does not
         // need and `reduce_motion` would disable anyway.
         let label = if view.state.buffering {
-            "Buffering…"
+            t("Buffering…")
         } else {
-            "Loading…"
+            t("Loading…")
         };
         return Some(
             div()
@@ -1088,7 +1100,7 @@ fn track_menu(
     if kind == TrackKind::Subtitle {
         let off = view.state.selected_track(kind).is_none();
         menu = menu.child(menu_row(
-            "Off".to_string(),
+            t("Off"),
             off,
             theme,
             cx.listener(|view, _, _, cx| {
@@ -1106,7 +1118,7 @@ fn track_menu(
                 .py_1()
                 .text_size(px(11.0))
                 .text_color(theme.text_muted)
-                .child("No tracks"),
+                .child(t("No tracks")),
         );
     }
 
@@ -1132,13 +1144,16 @@ fn track_menu(
 ///
 /// Mirrors the legacy `bind_tracks`: title first, then language, then codec, with
 /// the track number appended so two otherwise identical rows are distinguishable.
+///
+/// A track's own title and language are media metadata and are shown as the file
+/// spells them; only the fallback label and the external marker are ours.
 fn track_label(track: &tsukimi_mpv::Track) -> String {
     let primary = track
         .title
         .clone()
         .filter(|title| !title.is_empty())
         .or_else(|| track.lang.clone().filter(|lang| !lang.is_empty()))
-        .unwrap_or_else(|| format!("Track {}", track.id));
+        .unwrap_or_else(|| t_fmt("Track {id}", &[("id", &track.id.to_string())]));
 
     let mut label = primary;
     if let Some(codec) = track.codec.as_ref().filter(|codec| !codec.is_empty()) {
@@ -1146,7 +1161,9 @@ fn track_label(track: &tsukimi_mpv::Track) -> String {
         label.push_str(codec);
     }
     if track.external {
-        label.push_str(" (external)");
+        // A whole-sentence msgid rather than a bare suffix, so a translator can
+        // move the marker or spell it out.
+        label = t_fmt("{label} (external)", &[("label", &label)]);
     }
     label
 }
@@ -1486,7 +1503,7 @@ mod tests {
             codec: None,
             ..with_title
         };
-        assert_eq!(track_label(&bare), "Track 3");
+        assert_eq!(track_label(&bare), t_fmt("Track {id}", &[("id", "3")]));
     }
 
     #[test]
@@ -1500,7 +1517,11 @@ mod tests {
             selected: true,
             external: true,
         };
-        assert_eq!(track_label(&track), "English (external)");
+        assert_eq!(
+            track_label(&track),
+            t_fmt("{label} (external)", &[("label", "English")]),
+            "the media title is verbatim; only the marker is translated"
+        );
     }
 
     #[test]

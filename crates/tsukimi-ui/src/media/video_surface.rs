@@ -114,13 +114,13 @@ impl ScaleMode {
     }
 
     /// Short label for a menu.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            ScaleMode::Fit => "Fit",
-            ScaleMode::Fill => "Fill",
-            ScaleMode::FitSource => "Fit (no upscale)",
-            ScaleMode::Stretch => "Stretch",
-            ScaleMode::Native => "Native size",
+            ScaleMode::Fit => tsukimi_platform::i18n::t("Fit"),
+            ScaleMode::Fill => tsukimi_platform::i18n::t("Fill"),
+            ScaleMode::FitSource => tsukimi_platform::i18n::t("Fit (no upscale)"),
+            ScaleMode::Stretch => tsukimi_platform::i18n::t("Stretch"),
+            ScaleMode::Native => tsukimi_platform::i18n::t("Native size"),
         }
     }
 
@@ -218,7 +218,7 @@ fn no_video_placeholder() -> AnyElement {
             div()
                 .text_color(white().opacity(0.35))
                 .text_size(px(13.0))
-                .child("No video"),
+                .child(tsukimi_platform::i18n::t("No video")),
         )
         .into_any_element()
 }

@@ -30,4 +30,16 @@ futures-util.workspace = true
 itertools.workspace = true
 fnv.workspace = true
 xxhash-rust = { workspace = true, features = ["xxh3"] }
+dandanapi-client.workspace = true
 dirs = "6"
+
+# Distribution-only: derives the dandanplay request secret from the obfuscated
+# string in `yzlm`. Off by default so a normal build needs no credential at all,
+# and so the open-source build carries no secret material.
+yzlm = { workspace = true, optional = true }
+
+[features]
+default = []
+# Opt in to the `yzlm`-derived secret. The appid is still never a source literal;
+# it comes from `TSUKIMI_DANDANPLAY_APPID` at build time or from the environment.
+danmaku-bundled-secret = ["dep:yzlm"]

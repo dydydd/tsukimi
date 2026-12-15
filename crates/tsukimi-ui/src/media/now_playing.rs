@@ -55,6 +55,7 @@ use tsukimi_mpv::{
     MpvPlayer,
     TrackKind,
 };
+use tsukimi_platform::i18n::t;
 
 use crate::{
     media::{
@@ -117,11 +118,12 @@ impl RepeatMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// The translated label for the repeat button.
+    pub fn label(self) -> String {
         match self {
-            RepeatMode::Off => "Repeat off",
-            RepeatMode::All => "Repeat queue",
-            RepeatMode::One => "Repeat track",
+            RepeatMode::Off => t("Repeat off"),
+            RepeatMode::All => t("Repeat queue"),
+            RepeatMode::One => t("Repeat track"),
         }
     }
 }
@@ -433,7 +435,7 @@ impl NowPlaying {
                 .bg(theme.surface)
                 .text_size(px(12.0))
                 .text_color(theme.text_muted)
-                .child("No cover art")
+                .child(t("No cover art"))
                 .into_any_element(),
         }
     }
@@ -448,17 +450,18 @@ pub enum Transport {
 }
 
 impl Transport {
-    pub fn label(self, paused: bool) -> &'static str {
+    /// The translated label for this control.
+    pub fn label(self, paused: bool) -> String {
         match self {
-            Transport::Previous => "Previous",
+            Transport::Previous => t("Previous"),
             Transport::PlayPause => {
                 if paused {
-                    "Play"
+                    t("Play")
                 } else {
-                    "Pause"
+                    t("Pause")
                 }
             }
-            Transport::Next => "Next",
+            Transport::Next => t("Next"),
         }
     }
 }
@@ -511,7 +514,7 @@ impl Render for NowPlaying {
         let title = self
             .current_track()
             .map(|entry| entry.title.clone())
-            .unwrap_or_else(|| "Nothing playing".to_string());
+            .unwrap_or_else(|| t("Nothing playing"));
         let subtitle = self
             .current_track()
             .map(QueueEntry::subtitle)
@@ -682,9 +685,9 @@ impl Render for NowPlaying {
                             theme.text_muted
                         })
                         .child(if self.shuffle {
-                            "Shuffle on"
+                            t("Shuffle on")
                         } else {
-                            "Shuffle off"
+                            t("Shuffle off")
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.shuffle = !view.shuffle;
@@ -755,7 +758,7 @@ impl Render for NowPlaying {
                 div()
                     .text_size(px(12.0))
                     .text_color(theme.text_muted)
-                    .child("The queue is empty."),
+                    .child(t("The queue is empty.")),
             );
         }
 
@@ -971,10 +974,12 @@ mod tests {
 
     #[test]
     fn transport_labels_follow_the_pause_state() {
-        assert_eq!(Transport::PlayPause.label(true), "Play");
-        assert_eq!(Transport::PlayPause.label(false), "Pause");
-        assert_eq!(Transport::Previous.label(false), "Previous");
-        assert_eq!(Transport::Next.label(false), "Next");
+        // Compared against the helper, not an English literal: a machine with a
+        // `zh_CN` catalog installed translates these and the literal would fail.
+        assert_eq!(Transport::PlayPause.label(true), t("Play"));
+        assert_eq!(Transport::PlayPause.label(false), t("Pause"));
+        assert_eq!(Transport::Previous.label(false), t("Previous"));
+        assert_eq!(Transport::Next.label(false), t("Next"));
     }
 
     #[test]

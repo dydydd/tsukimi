@@ -257,9 +257,39 @@ pub fn run() {
         .run(move |cx: &mut App| {
             install_http_client(cx);
             crate::window::open_main_window(boot.settings, cx);
+            install_mpris(cx);
         });
 
     drop(guard);
+}
+
+/// Registers the MPRIS service once the application exists.
+///
+/// Bounded by `tsukimi_platform::mpris`'s own 5 s startup timeout, which only
+/// elapses against a hung bus; an absent session bus fails immediately and
+/// degrades to a log line. `NameTaken` is ordinary for a second instance and is
+/// never fatal, so nothing here can panic or refuse to start.
+fn install_mpris(cx: &mut App) {
+    match crate::mpris_host::install(cx) {
+        crate::mpris_host::MprisStatus::Running => {
+            // Read back through the installed global rather than trusting the
+            // start result alone: this is the only line that shows the handle
+            // actually reached the service that owns it.
+            let serving = cx
+                .try_global::<crate::mpris_host::MprisService>()
+                .is_some_and(crate::mpris_host::MprisService::is_running);
+            info!(
+                serving,
+                "MPRIS registered as org.mpris.MediaPlayer2.tsukimi"
+            );
+        }
+        crate::mpris_host::MprisStatus::NameTaken => {
+            info!("MPRIS left to the instance that already owns the bus name");
+        }
+        crate::mpris_host::MprisStatus::Unavailable(reason) => {
+            warn!(%reason, "MPRIS disabled; desktop media controls will not work");
+        }
+    }
 }
 
 /// Installs the reqwest-backed client GPUI needs for remote images.

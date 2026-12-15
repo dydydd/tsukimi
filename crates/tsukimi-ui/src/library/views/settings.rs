@@ -10,6 +10,7 @@ use gpui::{
     Context,
     IntoElement,
     Render,
+    SharedString,
     Window,
     div,
     prelude::*,
@@ -24,6 +25,18 @@ use tsukimi_core::settings::{
 
 use super::super::widgets;
 use crate::theme::Theme;
+use tsukimi_platform::i18n::t;
+
+/// One row of mutually exclusive settings choices.
+///
+/// The label is translated text and each option pairs a locale-independent key
+/// with its translated label and value, so grouping them keeps the already-long
+/// call signature readable.
+struct ChoiceRow<'a, T> {
+    label: &'a str,
+    key: &'a str,
+    options: &'a [(&'a str, String, T)],
+}
 
 /// The settings screen.
 pub struct AppSettingsView {
@@ -36,11 +49,19 @@ impl AppSettingsView {
     }
 
     /// Renders a row of mutually exclusive choices and wires the setter.
+    ///
+    /// Each option carries a key separate from its label: the element id is built
+    /// from the key so it does not change with the locale, while the label is
+    /// what the user reads.
     fn choice_row<T: Copy + PartialEq + 'static>(
-        &self, label: &'static str, options: &[(&'static str, T)], current: T, theme: Theme,
-        cx: &mut Context<Self>,
+        &self, row: ChoiceRow<'_, T>, current: T, theme: Theme, cx: &mut Context<Self>,
         set: impl Fn(&mut tsukimi_core::settings::Settings, T) + Send + Sync + 'static,
     ) -> impl IntoElement {
+        let ChoiceRow {
+            label,
+            key,
+            options,
+        } = row;
         let settings = self.settings.clone();
         let set = std::sync::Arc::new(set);
 
@@ -48,14 +69,19 @@ impl AppSettingsView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(theme.text_muted).child(label))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(label.to_string())),
+            )
             .child(div().flex().flex_row().gap_1().children(options.iter().map(
-                |(option_label, value)| {
+                |(option_key, option_label, value)| {
                     let selected = *value == current;
                     let value = *value;
                     let settings = settings.clone();
                     let set = set.clone();
-                    let id = format!("setting-{label}-{option_label}");
+                    let id = format!("setting-{key}-{option_key}");
 
                     div()
                         .id(gpui::SharedString::from(id))
@@ -88,7 +114,7 @@ impl AppSettingsView {
                             }
                             cx.notify();
                         }))
-                        .child(*option_label)
+                        .child(option_label.clone())
                 },
             )))
     }
@@ -104,7 +130,7 @@ impl Render for AppSettingsView {
                 .size_full()
                 .p_4()
                 .child(widgets::empty_block(
-                    "Settings are unavailable: the app was started without a settings file.",
+                    &t("Settings are unavailable: the app was started without a settings file."),
                     theme,
                 ))
                 .into_any_element();
@@ -120,7 +146,7 @@ impl Render for AppSettingsView {
             .size_full()
             .p_4()
             .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child("Settings"))
+            .child(div().text_2xl().text_color(theme.text).child(t("Settings")))
             .child(
                 div()
                     .text_xs()
@@ -131,34 +157,43 @@ impl Render for AppSettingsView {
 
         container = container
             .child(self.choice_row(
-                "Theme",
-                &[
-                    ("Follow system", ThemeMode::Auto),
-                    ("Light", ThemeMode::Light),
-                    ("Dark", ThemeMode::Dark),
-                ],
+                ChoiceRow {
+                    label: &t("Theme"),
+                    key: "theme",
+                    options: &[
+                        ("auto", t("Follow system"), ThemeMode::Auto),
+                        ("light", t("Light"), ThemeMode::Light),
+                        ("dark", t("Dark"), ThemeMode::Dark),
+                    ],
+                },
                 snapshot.theme.mode,
                 theme,
                 cx,
                 |settings, value| settings.theme.mode = value,
             ))
             .child(self.choice_row(
-                "Item labels",
-                &[
-                    ("Compact", ItemTextDisplay::Compact),
-                    ("Full", ItemTextDisplay::Full),
-                ],
+                ChoiceRow {
+                    label: &t("Item labels"),
+                    key: "item-labels",
+                    options: &[
+                        ("compact", t("Compact"), ItemTextDisplay::Compact),
+                        ("full", t("Full"), ItemTextDisplay::Full),
+                    ],
+                },
                 snapshot.library.item_text_display,
                 theme,
                 cx,
                 |settings, value| settings.library.item_text_display = value,
             ))
             .child(self.choice_row(
-                "Card style",
-                &[
-                    ("Integrated", ItemCardStyle::Integrated),
-                    ("Separated", ItemCardStyle::Separated),
-                ],
+                ChoiceRow {
+                    label: &t("Card style"),
+                    key: "card-style",
+                    options: &[
+                        ("integrated", t("Integrated"), ItemCardStyle::Integrated),
+                        ("separated", t("Separated"), ItemCardStyle::Separated),
+                    ],
+                },
                 snapshot.library.item_card_style,
                 theme,
                 cx,
@@ -166,21 +201,24 @@ impl Render for AppSettingsView {
             ))
             .child(widgets::divider(theme))
             .child(self.toggle_row(
-                "Merge next-up into Continue Watching",
+                &t("Merge next-up into Continue Watching"),
+                "merge-resume",
                 snapshot.library.merge_resume_and_next_up,
                 theme,
                 cx,
                 |settings, value| settings.library.merge_resume_and_next_up = value,
             ))
             .child(self.toggle_row(
-                "Show the Daily Recommend row",
+                &t("Show the Daily Recommend row"),
+                "daily-recommend",
                 snapshot.library.daily_recommend,
                 theme,
                 cx,
                 |settings, value| settings.library.daily_recommend = value,
             ))
             .child(self.toggle_row(
-                "Refresh home rows on return",
+                &t("Refresh home rows on return"),
+                "refresh-on-return",
                 snapshot.library.is_refresh,
                 theme,
                 cx,
@@ -188,21 +226,20 @@ impl Render for AppSettingsView {
             ));
 
         container
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(
-                        "Player, subtitle and network settings are owned by ui-media and ui-foundation.",
-                    ),
-            )
+            .child(div().text_xs().text_color(theme.text_muted).child(t(
+                "Player, subtitle and network settings are owned by ui-media and ui-foundation.",
+            )))
             .into_any_element()
     }
 }
 
 impl AppSettingsView {
+    /// A labelled on/off switch.
+    ///
+    /// `key` builds the element id so the id is independent of the translated
+    /// label.
     fn toggle_row(
-        &self, label: &'static str, value: bool, theme: Theme, cx: &mut Context<Self>,
+        &self, label: &str, key: &str, value: bool, theme: Theme, cx: &mut Context<Self>,
         set: impl Fn(&mut tsukimi_core::settings::Settings, bool) + Send + Sync + 'static,
     ) -> impl IntoElement {
         let settings = self.settings.clone();
@@ -215,10 +252,15 @@ impl AppSettingsView {
             .justify_between()
             .w(px(520.0))
             .py_1()
-            .child(div().text_sm().text_color(theme.text).child(label))
             .child(
                 div()
-                    .id(gpui::SharedString::from(format!("toggle-{label}")))
+                    .text_sm()
+                    .text_color(theme.text)
+                    .child(SharedString::from(label.to_string())),
+            )
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!("toggle-{key}")))
                     .w(px(36.0))
                     .h(px(20.0))
                     .rounded_full()

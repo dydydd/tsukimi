@@ -31,6 +31,7 @@ use gpui::{
     px,
 };
 use tsukimi_core::settings::SettingsHandle;
+use tsukimi_platform::i18n::t;
 
 use super::{
     actions::{
@@ -186,7 +187,7 @@ impl SidebarView {
         let route = entry.route;
 
         div()
-            .id(SharedString::from(format!("sidebar-{}", entry.label)))
+            .id(SharedString::from(entry.id))
             .flex()
             .flex_row()
             .items_center()
@@ -273,7 +274,11 @@ impl Render for SidebarView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(if expanded { "Tsukimi" } else { "つ" }),
+                            .child(if expanded {
+                                SharedString::from("Tsukimi")
+                            } else {
+                                SharedString::from("つ")
+                            }),
                     )
                     .child(
                         div()
@@ -307,7 +312,7 @@ impl Render for SidebarView {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .child(if self.context.session.server_name().is_empty() {
-                            "Libraries".to_string()
+                            t("Libraries")
                         } else {
                             self.context.session.server_name()
                         }),
@@ -316,6 +321,9 @@ impl Render for SidebarView {
             for library in &self.libraries {
                 sidebar = sidebar.child(self.button(
                     SidebarEntry {
+                        // The id is keyed on the server's library id, so it stays
+                        // stable when the label is translated.
+                        id: format!("sidebar-library-{}", library.id),
                         label: library.name.clone(),
                         section: Section::Library(library.id.clone()),
                         route: Route::Library {
@@ -334,7 +342,8 @@ impl Render for SidebarView {
             .child(widgets::divider(theme))
             .child(self.button(
                 SidebarEntry {
-                    label: "Servers".into(),
+                    id: "sidebar-servers".into(),
+                    label: t("Servers"),
                     section: Section::Servers,
                     route: Route::Servers,
                 },
@@ -342,7 +351,8 @@ impl Render for SidebarView {
             ))
             .child(self.button(
                 SidebarEntry {
-                    label: "Settings".into(),
+                    id: "sidebar-settings".into(),
+                    label: t("Settings"),
                     section: Section::Settings,
                     route: Route::AppSettings,
                 },
@@ -351,8 +361,13 @@ impl Render for SidebarView {
     }
 }
 
-/// One sidebar entry: a label, the section it highlights, and the route it opens.
+/// One sidebar entry: a stable element id, the label to show, the section it
+/// highlights, and the route it opens.
+///
+/// The id is separate from the label because the label is translated: keying an
+/// element id on a translated string would change it with the locale.
 struct SidebarEntry {
+    id: String,
     label: String,
     section: Section,
     route: Route,
@@ -362,17 +377,20 @@ impl SidebarEntry {
     fn fixed() -> [Self; 3] {
         [
             Self {
-                label: "Home".into(),
+                id: "sidebar-home".into(),
+                label: t("Home"),
                 section: Section::Home,
                 route: Route::Home,
             },
             Self {
-                label: "Favourites".into(),
+                id: "sidebar-favourites".into(),
+                label: t("Favourites"),
                 section: Section::Favorites,
                 route: Route::Favorites,
             },
             Self {
-                label: "Search".into(),
+                id: "sidebar-search".into(),
+                label: t("Search"),
                 section: Section::Search,
                 route: Route::Search {
                     query: String::new(),

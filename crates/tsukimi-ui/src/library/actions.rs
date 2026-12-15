@@ -13,6 +13,7 @@ use gpui::{
     MenuItem,
     actions,
 };
+use tsukimi_platform::i18n::t;
 
 actions!(
     library,
@@ -66,38 +67,43 @@ pub fn default_bindings() -> Vec<KeyBinding> {
 /// same structure from `MenuItem`s.
 fn menus(cx: &App) -> [Menu; 1] {
     let _ = cx;
+    // The labels are translated at menu-build time, which is once per process;
+    // a locale change needs a restart either way, so nothing here goes stale.
     [Menu::new("Tsukimi").items([
-        MenuItem::action("Home", GoHome),
-        MenuItem::action("Favourites", GoFavorites),
-        MenuItem::action("Search", FocusSearch),
+        MenuItem::action(t("Home"), GoHome),
+        MenuItem::action(t("Favourites"), GoFavorites),
+        MenuItem::action(t("Search"), FocusSearch),
         MenuItem::separator(),
-        MenuItem::action("Back", Back),
-        MenuItem::action("Forward", Forward),
+        MenuItem::action(t("Back"), Back),
+        MenuItem::action(t("Forward"), Forward),
         MenuItem::separator(),
-        MenuItem::action("Reload", Reload),
-        MenuItem::action("Toggle Sidebar", SidebarToggle),
+        MenuItem::action(t("Reload"), Reload),
+        MenuItem::action(t("Toggle Sidebar"), SidebarToggle),
     ])]
 }
 
 /// A single action's user-facing label, for tooltips and menus.
-pub fn label(action: &dyn Action) -> &'static str {
+///
+/// Returns an owned `String` rather than a `&'static str` because the label is
+/// translated at call time and may come from the catalog.
+pub fn label(action: &dyn Action) -> String {
     let action = action.as_any();
     if action.is::<Back>() {
-        "Back"
+        t("Back")
     } else if action.is::<Forward>() {
-        "Forward"
+        t("Forward")
     } else if action.is::<GoHome>() {
-        "Home"
+        t("Home")
     } else if action.is::<FocusSearch>() {
-        "Search"
+        t("Search")
     } else if action.is::<SidebarToggle>() {
-        "Toggle Sidebar"
+        t("Toggle Sidebar")
     } else if action.is::<Reload>() {
-        "Reload"
+        t("Reload")
     } else if action.is::<GoFavorites>() {
-        "Favourites"
+        t("Favourites")
     } else {
-        "Action"
+        t("Action")
     }
 }
 
@@ -115,7 +121,11 @@ mod tests {
 
     #[test]
     fn labels_cover_every_declared_action() {
-        assert_eq!(label(&Back), "Back");
-        assert_eq!(label(&Reload), "Reload");
+        // The label is translated, so the assertion compares against the same
+        // helper rather than an English literal: this machine has a real
+        // `zh_CN` catalog installed and the literal would not hold there.
+        assert_eq!(label(&Back), t("Back"));
+        assert_eq!(label(&Reload), t("Reload"));
+        assert!(!label(&Back).is_empty());
     }
 }

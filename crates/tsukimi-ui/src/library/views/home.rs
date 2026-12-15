@@ -17,6 +17,10 @@ use gpui::{
     px,
 };
 use tsukimi_core::models::MediaItem;
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 use super::super::{
     data::{
@@ -80,7 +84,7 @@ impl HomeView {
             return;
         }
         let Some(client) = self.session.client() else {
-            self.shelves = Load::Failed("Sign in to see your library.".into());
+            self.shelves = Load::Failed(t("Sign in to see your library."));
             return;
         };
         self.shelves = Load::Loading;
@@ -144,14 +148,14 @@ impl HomeView {
 
                 let mut shelves: Vec<(String, Vec<MediaItem>, CardShape)> = Vec::new();
                 if !resume.is_empty() {
-                    shelves.push(("Continue Watching".into(), resume, CardShape::Backdrop));
+                    shelves.push((t("Continue Watching"), resume, CardShape::Backdrop));
                 }
                 if !next_up.is_empty() {
                     shelves.push((
                         if merge_resume {
-                            "Continue Watching".into()
+                            t("Continue Watching")
                         } else {
-                            "Next Up".into()
+                            t("Next Up")
                         },
                         next_up,
                         CardShape::Backdrop,
@@ -160,7 +164,7 @@ impl HomeView {
                 for (index, items) in latest {
                     let library = &libraries[index];
                     shelves.push((
-                        format!("Latest {}", library.name),
+                        t_fmt("Latest {library}", &[("library", &library.name)]),
                         items,
                         CardShape::for_collection(library.collection.as_deref(), "Video", false),
                     ));
@@ -215,7 +219,7 @@ impl Render for HomeView {
             }
             Load::Ready(shelves) if shelves.is_empty() => {
                 container = container.child(widgets::empty_block(
-                    "This server has nothing to show yet.",
+                    &t("This server has nothing to show yet."),
                     theme,
                 ));
             }

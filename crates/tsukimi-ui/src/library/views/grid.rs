@@ -43,6 +43,11 @@ use super::super::{
     },
 };
 use crate::theme::Theme;
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+    tn,
+};
 
 /// Minimum card width; more columns are added as the window widens.
 const MIN_CARD_WIDTH: f32 = 140.0;
@@ -124,7 +129,9 @@ pub struct LibraryView {
 /// One group of filter values the server offers.
 #[derive(Debug, Clone)]
 pub struct FilterGroup {
-    pub label: &'static str,
+    /// Stable key for element ids; never translated.
+    pub key: &'static str,
+    pub label: String,
     pub kind: tsukimi_core::client::FilterListKind,
     pub values: Vec<(String, String)>,
 }
@@ -184,7 +191,7 @@ impl LibraryView {
             return;
         }
         let Some(client) = self.session.client() else {
-            self.items = Load::Failed("Sign in to browse this library.".into());
+            self.items = Load::Failed(t("Sign in to browse this library."));
             return;
         };
         self.items = Load::Loading;
@@ -310,18 +317,32 @@ impl LibraryView {
         cx.spawn(async move |this, cx| {
             let result = super::super::data::request(async move {
                 let mut groups = Vec::new();
-                for (label, kind) in [
-                    ("Genre", tsukimi_core::client::FilterListKind::Genres),
-                    ("Year", tsukimi_core::client::FilterListKind::Years),
+                for (key, label, kind) in [
                     (
-                        "Rating",
+                        "genre",
+                        t("Genre"),
+                        tsukimi_core::client::FilterListKind::Genres,
+                    ),
+                    (
+                        "year",
+                        t("Year"),
+                        tsukimi_core::client::FilterListKind::Years,
+                    ),
+                    (
+                        "rating",
+                        t("Rating"),
                         tsukimi_core::client::FilterListKind::OfficialRatings,
                     ),
-                    ("Studio", tsukimi_core::client::FilterListKind::Studios),
-                    ("Tag", tsukimi_core::client::FilterListKind::Tags),
+                    (
+                        "studio",
+                        t("Studio"),
+                        tsukimi_core::client::FilterListKind::Studios,
+                    ),
+                    ("tag", t("Tag"), tsukimi_core::client::FilterListKind::Tags),
                 ] {
                     match client.filters(kind).await {
                         Ok(list) => groups.push(FilterGroup {
+                            key,
                             label,
                             kind,
                             values: list
@@ -331,7 +352,7 @@ impl LibraryView {
                                 .collect(),
                         }),
                         Err(error) => {
-                            tracing::warn!(group = label, "filter values failed: {error}");
+                            tracing::warn!(group = key, "filter values failed: {error}");
                         }
                     }
                 }
@@ -467,11 +488,17 @@ impl LibraryView {
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let count = match &self.items {
             Load::Ready(items) => {
-                if self.total > 0 {
-                    format!("{} items", self.total)
+                let total = if self.total > 0 {
+                    self.total
                 } else {
-                    format!("{} items", items.len())
-                }
+                    items.len() as u32
+                };
+                // `tn` picks the plural form; the placeholder is substituted
+                // afterwards, so a translator may move it within the sentence.
+                t_fmt(
+                    tn("{count} item", "{count} items", u64::from(total)),
+                    &[("count", &total.to_string())],
+                )
             }
             _ => String::new(),
         };
@@ -494,9 +521,9 @@ impl LibraryView {
                 this.child(widgets::ghost_button(
                     "library-filter",
                     if self.filters.is_empty() {
-                        "Filter"
+                        t("Filter")
                     } else {
-                        "Filter ·on"
+                        t("Filter ·on")
                     },
                     theme,
                     cx.listener(|view, _, _, cx| {
@@ -511,8 +538,8 @@ impl LibraryView {
             .child(widgets::ghost_button(
                 "library-layout",
                 match self.layout {
-                    LayoutMode::Grid => "List",
-                    LayoutMode::List => "Grid",
+                    LayoutMode::Grid => t("List"),
+                    LayoutMode::List => t("Grid"),
                 },
                 theme,
                 cx.listener(|view, _, _, cx| {
@@ -552,10 +579,10 @@ impl LibraryView {
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .child(div().text_base().text_color(theme.text).child("Filters"))
+                    .child(div().text_base().text_color(theme.text).child(t("Filters")))
                     .child(widgets::ghost_button(
                         "filter-close",
-                        "Close",
+                        t("Close"),
                         theme,
                         cx.listener(|view, _, _, cx| {
                             view.filters_open = false;
@@ -574,10 +601,10 @@ impl LibraryView {
                 .flex_wrap()
                 .children(
                     [
-                        ("Any", 0u32),
-                        ("Played", 1),
-                        ("Unplayed", 2),
-                        ("In progress", 3),
+                        (t("Any"), 0u32),
+                        (t("Played"), 1),
+                        (t("Unplayed"), 2),
+                        (t("In progress"), 3),
                     ]
                     .into_iter()
                     .map(|(label, value)| {
@@ -623,7 +650,7 @@ impl LibraryView {
                             view.filters.favourite = !view.filters.favourite;
                             view.reload(cx);
                         }))
-                        .child("Favourites")
+                        .child(t("Favourites"))
                 }),
         );
 
@@ -664,7 +691,7 @@ impl LibraryView {
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child(group.label),
+                                    .child(gpui::SharedString::from(group.label.clone())),
                             )
                             .child(div().flex().flex_row().flex_wrap().gap_1().children(
                                 group.values.iter().take(24).map(|(name, id)| {
@@ -679,7 +706,7 @@ impl LibraryView {
                                     div()
                                         .id(gpui::SharedString::from(format!(
                                             "filter-{}-{id}",
-                                            group.label
+                                            group.key
                                         )))
                                         .px_2()
                                         .py_1()
@@ -760,7 +787,7 @@ impl Render for LibraryView {
             Load::Idle | Load::Loading => widgets::spinner(theme),
             Load::Failed(message) => widgets::error_block(message, theme),
             Load::Ready(items) if items.is_empty() => {
-                widgets::empty_block("Nothing here yet.", theme)
+                widgets::empty_block(&t("Nothing here yet."), theme)
             }
             Load::Ready(items) => match self.layout {
                 LayoutMode::Grid => self.render_grid(items, available, theme, cx),

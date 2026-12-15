@@ -20,6 +20,7 @@ use tsukimi_mpv::{
     PlayerEvent,
     PropertyChange,
 };
+use tsukimi_platform::i18n::t;
 
 // Re-exported so the views import tracks from one place without depending on the
 // mpv crate's module layout.
@@ -104,11 +105,9 @@ impl PlayerState {
                 self.buffering = false;
                 match reason {
                     EndReason::Error => {
-                        self.error = Some(
-                            error
-                                .clone()
-                                .unwrap_or_else(|| "playback failed".to_string()),
-                        );
+                        // The one placeholder the player overlay shows, so it is
+                        // translated; mpv's own message is passed through as-is.
+                        self.error = Some(error.clone().unwrap_or_else(|| t("playback failed")));
                     }
                     // A normal end, a user stop, or shutdown: the view keeps the
                     // last frame rather than showing an error.

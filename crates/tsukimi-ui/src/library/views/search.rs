@@ -40,6 +40,7 @@ use super::super::{
     widgets,
 };
 use crate::theme::Theme;
+use tsukimi_platform::i18n::t;
 
 /// How long to wait after the last keystroke before querying.
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
@@ -64,6 +65,25 @@ const SEARCHABLE_TYPES: [(&str, &str); 6] = [
     ("Tracks", "Audio"),
 ];
 
+/// The translated label for a switch.
+///
+/// The msgid is this function's `match`, so it stays a literal at every arm and
+/// `xgettext` can see it; the array above cannot hold it because a `const` is
+/// built before gettext is initialised.
+fn type_label(english: &str) -> String {
+    match english {
+        "Movies" => t("Movies"),
+        "Series" => t("Series"),
+        "Episodes" => t("Episodes"),
+        "Box sets" => t("Box sets"),
+        "Albums" => t("Albums"),
+        "Tracks" => t("Tracks"),
+        // Unreachable with the table above; keeping the input untranslated is
+        // better than a dynamically built msgid no catalogue can ever match.
+        other => other.to_owned(),
+    }
+}
+
 /// The search view.
 pub struct SearchView {
     nav: Nav,
@@ -85,7 +105,7 @@ impl SearchView {
     pub fn new(nav: Nav, initial: String, cx: &mut Context<Self>) -> Self {
         let session = nav.session().clone();
         let theme = *Theme::current(cx);
-        let query = cx.new(|cx| TextInput::new(theme, "Search films, series, music…", cx));
+        let query = cx.new(|cx| TextInput::new(theme, t("Search films, series, music…"), cx));
         if !initial.is_empty() {
             query.update(cx, |input, cx| input.set_text(initial.clone(), cx));
         }
@@ -158,13 +178,13 @@ impl SearchView {
             return;
         }
         let Some(client) = self.session.client() else {
-            self.results = Load::Failed("Sign in to search.".into());
+            self.results = Load::Failed(t("Sign in to search."));
             return;
         };
 
         let types = self.selected_types();
         if types.is_empty() {
-            self.results = Load::Failed("Pick at least one type to search.".into());
+            self.results = Load::Failed(t("Pick at least one type to search."));
             cx.notify();
             return;
         }
@@ -205,6 +225,7 @@ impl SearchView {
                 .enumerate()
                 .map(|(index, (label, _))| {
                     let on = self.enabled[index];
+                    let label = type_label(label);
                     div()
                         .id(gpui::SharedString::from(format!("search-type-{index}")))
                         .px_2()
@@ -219,7 +240,7 @@ impl SearchView {
                             view.enabled[index] = !view.enabled[index];
                             view.search(cx);
                         }))
-                        .child(*label)
+                        .child(gpui::SharedString::from(label))
                 }),
         )
     }
@@ -231,11 +252,13 @@ impl Render for SearchView {
         let available = f32::from(window.viewport_size().width) - 32.0;
 
         let body = match &self.results {
-            Load::Idle => widgets::empty_block("Type at least two characters to search.", theme),
+            Load::Idle => {
+                widgets::empty_block(&t("Type at least two characters to search."), theme)
+            }
             Load::Loading => widgets::spinner(theme),
             Load::Failed(message) => widgets::error_block(message, theme),
             Load::Ready(items) if items.is_empty() => {
-                widgets::empty_block("Nothing matched.", theme)
+                widgets::empty_block(&t("Nothing matched."), theme)
             }
             Load::Ready(items) => {
                 let columns =
@@ -305,7 +328,7 @@ impl Render for SearchView {
                     .child(div().w(px(420.0)).child(self.query.clone()))
                     .child(widgets::ghost_button(
                         "search-reload",
-                        "Search",
+                        t("Search"),
                         theme,
                         cx.listener(|view, _, _, cx| view.search(cx)),
                     )),

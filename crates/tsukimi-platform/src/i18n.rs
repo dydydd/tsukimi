@@ -276,6 +276,28 @@ pub fn t_dynamic(msgid: String) -> String {
 
 /// `t!` for the common case, with the legacy `gettext("…")` argument shape.
 ///
+/// # Deprecated for new code: `xgettext` cannot see these macros
+///
+/// The Rust parser in GNU `xgettext` ≥ 1.0 does **not** descend into macro token
+/// trees. With `--language=Rust --keyword=t`, a `t("…")` call is extracted and a
+/// `t!("…")` invocation is silently skipped — which makes every macro call site a
+/// permanently untranslatable msgid. Verified directly:
+///
+/// ```text
+/// $ xgettext --language=Rust --keyword=t --keyword=t_fmt:1 -o - probe.rs
+/// msgid "plain call"        # t("plain call")
+/// msgid "fmt call {n}"      # t_fmt("fmt call {n}", &[])
+///                           # t!("macro bang") and t_fmt!("…") produced nothing
+/// ```
+///
+/// **Use the function forms instead**: [`t`], [`t_fmt`], [`tn`], [`tctxt`],
+/// [`t_error`]. Every call site in `tsukimi-ui` uses them for this reason, and
+/// these macros are currently unused. They are kept only so that a future
+/// extraction step which understands macros (or a move to a gettext crate that
+/// parses Rust ASTs) can adopt them without a flag day. Do not add new call sites.
+///
+/// `t_fmt!` carries the same caveat and the same recommendation.
+///
 /// ```ignore
 /// let msg = t!("Video filter settings cleared.");
 /// let msg = t!("Failed to load {}", kind);   // format! semantics on the result

@@ -163,7 +163,13 @@ impl JellyfinClient {
     }
 
     /// `GET MediaSegments/{id}` — intro/outro markers for the skip button.
+    ///
+    /// Emby does not serve this endpoint and the legacy client reported it as an
+    /// error rather than drawing a skip button that never works.
     pub async fn skippable_segments(&self, id: &str) -> Result<crate::models::MediaSegmentList> {
+        if !self.is_jellyfin() {
+            return self.unsupported("skippable media segments");
+        }
         let path = format!("MediaSegments/{id}");
         // `includeSegmentTypes` is repeated, which is why QueryPairs preserves
         // duplicates instead of using a map.
@@ -203,7 +209,7 @@ impl JellyfinClient {
             if let Some(play_session_id) = play_session_id {
                 pairs.append_pair("PlaySessionId", play_session_id);
             }
-            pairs.append_pair("ApiKey", self.access_token());
+            pairs.append_pair(self.api_key_param(), self.access_token());
         }
         Ok(url.to_string())
     }
@@ -284,7 +290,7 @@ impl JellyfinClient {
                 .append_pair("StartTimeTicks", "0")
                 .append_pair("EnableRedirection", "true")
                 .append_pair("EnableRemoteMedia", "false")
-                .append_pair("ApiKey", self.access_token());
+                .append_pair(self.api_key_param(), self.access_token());
         }
         Ok(url.to_string())
     }
@@ -384,9 +390,12 @@ impl JellyfinClient {
     }
 
     /// `DELETE Users/{user_id}/PlayedItems/{id}`.
+    ///
+    /// Emby refuses the `DELETE` and wants `POST …/PlayedItems/{id}/Delete`;
+    /// [`Self::delete_state`] chooses.
     pub async fn mark_unplayed(&self, id: &str, series_id: Option<&str>) -> Result<()> {
         let path = format!("Users/{}/PlayedItems/{id}", self.user_id());
-        self.delete(&path, &QueryPairs::new()).await?;
+        self.delete_state(&path, &QueryPairs::new()).await?;
         self.invalidate_if_series(series_id);
         Ok(())
     }
@@ -420,9 +429,12 @@ impl JellyfinClient {
     }
 
     /// `DELETE Users/{user_id}/FavoriteItems/{id}`.
+    ///
+    /// Emby refuses the `DELETE` and wants `POST …/FavoriteItems/{id}/Delete`;
+    /// [`Self::delete_state`] chooses.
     pub async fn unfavourite(&self, id: &str) -> Result<()> {
         let path = format!("Users/{}/FavoriteItems/{id}", self.user_id());
-        self.delete(&path, &QueryPairs::new()).await
+        self.delete_state(&path, &QueryPairs::new()).await
     }
 
     /// Flips the favourite state of `item` and reports the new value.

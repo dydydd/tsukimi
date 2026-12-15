@@ -38,6 +38,10 @@ use super::{
     },
 };
 use crate::theme::Theme;
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 /// The detail view.
 pub struct DetailView {
@@ -83,7 +87,7 @@ impl DetailView {
             return;
         }
         let Some(client) = self.session.client() else {
-            self.item = Load::Failed("Sign in to see this item.".into());
+            self.item = Load::Failed(t("Sign in to see this item."));
             return;
         };
         self.item = Load::Loading;
@@ -169,7 +173,7 @@ impl DetailView {
         let start = if resume { item.resume_seconds() } else { 0.0 };
 
         if !playback::has_handler() {
-            self.action_error = Some("The player is not available in this build.".into());
+            self.action_error = Some(t("The player is not available in this build."));
             cx.notify();
             return;
         }
@@ -308,14 +312,21 @@ impl DetailView {
             .gap_2()
             .child(widgets::primary_button(
                 "detail-play",
-                if self.playing { "Starting…" } else { "Play" },
+                if self.playing {
+                    t("Starting…")
+                } else {
+                    t("Play")
+                },
                 theme,
                 cx.listener(|view, _, _, cx| view.play(false, cx)),
             ))
             .when(resumable && playable, |this| {
-                let label = format!(
-                    "Resume {}",
-                    tsukimi_core::models::format_seconds(item.resume_seconds() as i64)
+                let label = t_fmt(
+                    "Resume {time}",
+                    &[(
+                        "time",
+                        &tsukimi_core::models::format_seconds(item.resume_seconds() as i64),
+                    )],
                 );
                 this.child(widgets::ghost_button(
                     "detail-resume",
@@ -326,16 +337,20 @@ impl DetailView {
             })
             .child(widgets::ghost_button(
                 "detail-played",
-                if played { "Unwatch" } else { "Mark watched" },
+                if played {
+                    t("Unwatch")
+                } else {
+                    t("Mark watched")
+                },
                 theme,
                 cx.listener(|view, _, _, cx| view.toggle_played(cx)),
             ))
             .child(widgets::ghost_button(
                 "detail-favourite",
                 if favourite {
-                    "Unfavourite"
+                    t("Unfavourite")
                 } else {
-                    "Favourite"
+                    t("Favourite")
                 },
                 theme,
                 cx.listener(|view, _, _, cx| view.toggle_favourite(cx)),
@@ -343,7 +358,7 @@ impl DetailView {
             .when(admin_dialog_allowed, |this| {
                 this.child(widgets::ghost_button(
                     "detail-identify",
-                    "Identify",
+                    t("Identify"),
                     theme,
                     cx.listener(|view, _, _, cx| {
                         view.open_dialog(DialogKind::Identify, cx);
@@ -351,7 +366,7 @@ impl DetailView {
                 ))
                 .child(widgets::ghost_button(
                     "detail-metadata",
-                    "Edit metadata",
+                    t("Edit Metadata"),
                     theme,
                     cx.listener(|view, _, _, cx| {
                         view.open_dialog(DialogKind::Metadata, cx);
@@ -361,7 +376,7 @@ impl DetailView {
             .when(item.item_type == "Series", |this| {
                 this.child(widgets::ghost_button(
                     "detail-missing",
-                    "Missing episodes",
+                    t("Missing Episodes"),
                     theme,
                     cx.listener(|view, _, _, cx| {
                         view.open_dialog(DialogKind::MissingEpisodes, cx);
@@ -373,32 +388,33 @@ impl DetailView {
     fn metadata(&self, item: &MediaItem, theme: Theme) -> impl IntoElement {
         let mut rows = Vec::new();
         if let Some(year) = item.production_year {
-            rows.push(widgets::meta_line("Year", year.to_string(), theme));
+            rows.push(widgets::meta_line(&t("Year"), year.to_string(), theme));
         }
         if let Some(rating) = item.official_rating.as_ref().filter(|r| !r.is_empty()) {
-            rows.push(widgets::meta_line("Rated", rating.clone(), theme));
+            rows.push(widgets::meta_line(&t("Rated"), rating.clone(), theme));
         }
         if let Some(score) = item.community_rating {
+            // The score shape is a number and a separator, not prose.
             rows.push(widgets::meta_line(
-                "Rating",
+                &t("Rating"),
                 format!("{score:.1} / 10"),
                 theme,
             ));
         }
         if let Some(runtime) = item.runtime_label() {
-            rows.push(widgets::meta_line("Runtime", runtime, theme));
+            rows.push(widgets::meta_line(&t("Runtime"), runtime, theme));
         }
         if let Some(series) = &item.series_name {
-            rows.push(widgets::meta_line("Series", series.clone(), theme));
+            rows.push(widgets::meta_line(&t("Series"), series.clone(), theme));
         }
         if let Some(album) = &item.album {
-            rows.push(widgets::meta_line("Album", album.clone(), theme));
+            rows.push(widgets::meta_line(&t("Album"), album.clone(), theme));
         }
         if let Some(artists) = item.artists.as_ref().filter(|a| !a.is_empty()) {
-            rows.push(widgets::meta_line("Artists", artists.join(", "), theme));
+            rows.push(widgets::meta_line(&t("Artists"), artists.join(", "), theme));
         }
         if let Some(path) = item.path.as_ref().filter(|p| !p.is_empty()) {
-            rows.push(widgets::meta_line("File", path.clone(), theme));
+            rows.push(widgets::meta_line(&t("File"), path.clone(), theme));
         }
 
         div().flex().flex_col().gap_1().children(rows).when_some(
@@ -425,12 +441,15 @@ impl DetailView {
                 let selected = self.selected_season.as_deref() == Some(season.id.as_str());
                 let id = season.id.clone();
                 let label = if season.name.is_empty() {
-                    format!(
-                        "Season {}",
-                        season
-                            .index_number
-                            .map(|n| n.to_string())
-                            .unwrap_or_default()
+                    t_fmt(
+                        "Season {index}",
+                        &[(
+                            "index",
+                            &season
+                                .index_number
+                                .map(|n| n.to_string())
+                                .unwrap_or_default(),
+                        )],
                     )
                 } else {
                     season.name.clone()
@@ -487,7 +506,7 @@ impl DetailView {
             Load::Idle | Load::Loading => widgets::spinner(theme),
             Load::Failed(message) => widgets::error_block(message, theme),
             Load::Ready(episodes) if episodes.is_empty() => {
-                widgets::empty_block("No episodes in this season.", theme)
+                widgets::empty_block(&t("No episodes in this season."), theme)
             }
             Load::Ready(episodes) => {
                 div()
@@ -531,7 +550,7 @@ impl Render for DetailView {
                     .overview
                     .clone()
                     .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "No description available.".to_string());
+                    .unwrap_or_else(|| t("No description available."));
 
                 container = container
                     .child(self.artwork(&item, theme))

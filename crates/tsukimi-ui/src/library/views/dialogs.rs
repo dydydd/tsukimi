@@ -38,6 +38,10 @@ use super::super::{
     widgets,
 };
 use crate::theme::Theme;
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 /// Which dialog is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +52,11 @@ pub enum DialogKind {
 }
 
 impl DialogKind {
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            DialogKind::Identify => "Identify",
-            DialogKind::Metadata => "Edit metadata",
-            DialogKind::MissingEpisodes => "Missing episodes",
+            DialogKind::Identify => t("Identify"),
+            DialogKind::Metadata => t("Edit Metadata"),
+            DialogKind::MissingEpisodes => t("Missing Episodes"),
         }
     }
 }
@@ -90,15 +94,15 @@ impl DialogView {
     pub fn new(nav: Nav, item: MediaItem, kind: DialogKind, cx: &mut Context<Self>) -> Self {
         let session = nav.session().clone();
         let theme = *Theme::current(cx);
-        let name_input = cx.new(|cx| TextInput::new(theme, "Name", cx));
+        let name_input = cx.new(|cx| TextInput::new(theme, t("Name"), cx));
         name_input.update(cx, |input, cx| input.set_text(item.name.clone(), cx));
-        let year_input = cx.new(|cx| TextInput::new(theme, "Year", cx));
+        let year_input = cx.new(|cx| TextInput::new(theme, t("Year"), cx));
         if let Some(year) = item.production_year {
             year_input.update(cx, |input, cx| input.set_text(year.to_string(), cx));
         }
-        let title_input = cx.new(|cx| TextInput::new(theme, "Title", cx));
+        let title_input = cx.new(|cx| TextInput::new(theme, t("Title"), cx));
         title_input.update(cx, |input, cx| input.set_text(item.name.clone(), cx));
-        let overview_input = cx.new(|cx| TextInput::new(theme, "Overview", cx));
+        let overview_input = cx.new(|cx| TextInput::new(theme, t("Overview"), cx));
         if let Some(overview) = item.overview.clone() {
             overview_input.update(cx, |input, cx| input.set_text(overview, cx));
         }
@@ -149,12 +153,12 @@ impl DialogView {
 
     fn search(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.session.client() else {
-            self.hits = Load::Failed("Sign in to search for metadata.".into());
+            self.hits = Load::Failed(t("Sign in to search for metadata."));
             return;
         };
         let term = self.name_input.read(cx).text();
         if term.trim().is_empty() {
-            self.hits = Load::Failed("Enter a name to search for.".into());
+            self.hits = Load::Failed(t("Enter a name to search for."));
             cx.notify();
             return;
         }
@@ -201,7 +205,7 @@ impl DialogView {
             this.update(cx, |view, cx| {
                 view.hits = match result {
                     Ok(hits) if hits.is_empty() => {
-                        Load::Failed("No provider matched that name.".into())
+                        Load::Failed(t("No provider matched that name."))
                     }
                     Ok(hits) => Load::Ready(hits),
                     Err(message) => Load::Failed(message),
@@ -231,7 +235,8 @@ impl DialogView {
                 match result {
                     Ok(()) => {
                         view.save_state = Load::Ready(());
-                        view.status = Some(format!("Applied {}.", hit.display.name));
+                        view.status =
+                            Some(t_fmt("Applied {name}.", &[("name", &hit.display.name)]));
                     }
                     Err(message) => {
                         view.save_state = Load::Failed(message.clone());
@@ -272,7 +277,7 @@ impl DialogView {
                 match result {
                     Ok(()) => {
                         view.save_state = Load::Ready(());
-                        view.status = Some("Saved.".into());
+                        view.status = Some(t("Saved."));
                     }
                     Err(message) => {
                         view.save_state = Load::Failed(message.clone());
@@ -288,7 +293,7 @@ impl DialogView {
 
     fn load_missing(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.session.client() else {
-            self.missing = Load::Failed("Sign in to look up missing episodes.".into());
+            self.missing = Load::Failed(t("Sign in to look up missing episodes."));
             return;
         };
         let series_id = self.item.id.clone();
@@ -325,14 +330,19 @@ impl DialogView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child("Search the metadata providers, then pick a match to apply."),
-            )
-            .child(text_input::labelled("Name", self.name_input.clone(), theme))
-            .child(text_input::labelled("Year", self.year_input.clone(), theme))
+            .child(div().text_xs().text_color(theme.text_muted).child(t(
+                "Search the metadata providers, then pick a match to apply.",
+            )))
+            .child(text_input::labelled(
+                t("Name"),
+                self.name_input.clone(),
+                theme,
+            ))
+            .child(text_input::labelled(
+                t("Year"),
+                self.year_input.clone(),
+                theme,
+            ))
             .child(
                 div()
                     .flex()
@@ -340,7 +350,7 @@ impl DialogView {
                     .gap_2()
                     .child(widgets::primary_button(
                         "identify-search",
-                        "Search",
+                        t("Search"),
                         theme,
                         cx.listener(|view, _, _, cx| view.search(cx)),
                     )),
@@ -348,7 +358,7 @@ impl DialogView {
             .child(widgets::divider(theme));
 
         body = body.child(match &self.hits {
-            Load::Idle => widgets::empty_block("No search has run yet.", theme),
+            Load::Idle => widgets::empty_block(&t("No search has run yet."), theme),
             Load::Loading => widgets::spinner(theme),
             Load::Failed(message) => widgets::error_block(message, theme),
             Load::Ready(hits) => div()
@@ -394,12 +404,12 @@ impl DialogView {
             .flex_col()
             .gap_2()
             .child(text_input::labelled(
-                "Title",
+                t("Title"),
                 self.title_input.clone(),
                 theme,
             ))
             .child(text_input::labelled(
-                "Overview",
+                t("Overview"),
                 self.overview_input.clone(),
                 theme,
             ))
@@ -410,7 +420,7 @@ impl DialogView {
                     .gap_2()
                     .child(widgets::primary_button(
                         "metadata-save",
-                        "Save",
+                        t("Save"),
                         theme,
                         cx.listener(|view, _, _, cx| view.save(cx)),
                     )),
@@ -423,7 +433,7 @@ impl DialogView {
             Load::Idle | Load::Loading => widgets::spinner(theme),
             Load::Failed(message) => widgets::error_block(message, theme),
             Load::Ready(items) if items.is_empty() => {
-                widgets::empty_block("Every aired episode has a file.", theme)
+                widgets::empty_block(&t("Every aired episode has a file."), theme)
             }
             Load::Ready(items) => div()
                 .flex()
@@ -474,7 +484,7 @@ impl Render for DialogView {
                             .child(div().text_base().child(kind.title()))
                             .child(widgets::ghost_button(
                                 "dialog-close",
-                                "Close",
+                                t("Close"),
                                 theme,
                                 cx.listener(|view, _, _, cx| {
                                     view.close(cx);

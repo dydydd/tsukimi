@@ -31,20 +31,28 @@ use crate::{
         Error,
         Result,
     },
+    models::ServerType,
 };
 
 /// Identifies this install to the server.
-///
-/// `ServerType` is deliberately absent: the legacy client also spoke to Emby,
-/// which needs a different header set and a `/emby/` base path. This client is
-/// Jellyfin-only (see `docs/gpui-migration`: the target is a Jellyfin client), so
-/// the Emby branches are dropped rather than carried along untested.
 pub const CLIENT_NAME: &str = CLIENT_ID;
 
+/// Emby serves its whole API under this path prefix; Jellyfin serves it at the
+/// root. `Url::join` with a trailing slash keeps the prefix as a directory.
+const EMBY_PATH_PREFIX: &str = "emby/";
+
+/// Emby spells the access-token query parameter in snake case on the endpoints
+/// mpv and the image loader fetch directly; Jellyfin uses `ApiKey`.
+const API_KEY_EMBY: &str = "api_key";
+const API_KEY_JELLYFIN: &str = "ApiKey";
+
 /// Builds the `Authorization` header value for the MediaBrowser protocol.
-/// Field order matches the legacy client so servers that log or compare the
-/// string see what they used to.
-pub(crate) fn authorization_header(
+///
+/// Every value is quoted: the server splits this on commas and `=`, so an
+/// unquoted value containing either breaks the whole header. Field order matches
+/// the legacy client so servers that log or compare the string see what they
+/// used to.
+pub(crate) fn jellyfin_authorization(
     device_name: &str, device_id: &str, user_id: Option<&str>, token: Option<&str>,
 ) -> String {
     let mut value = format!(
@@ -57,6 +65,93 @@ pub(crate) fn authorization_header(
         value.push_str(&format!(", Token=\"{token}\""));
     }
     format!("MediaBrowser {value}")
+}
+
+/// Builds the `X-Emby-authorization` header value.
+///
+/// Three differences from the Jellyfin form, all of them load-bearing: the
+/// `Emby ` prefix instead of `MediaBrowser `, **no quotes** around any value, and
+/// no space after the separating commas. The token is *not* part of this string;
+/// Emby reads it from the separate `X-Emby-Token` header.
+pub(crate) fn emby_authorization(
+    device_name: &str, device_id: &str, user_id: Option<&str>,
+) -> String {
+    let mut value =
+        format!("Client={CLIENT_NAME},Device={device_name},DeviceId={device_id},Version={VERSION}");
+    if let Some(user_id) = user_id.filter(|id| !id.is_empty()) {
+        value.push_str(&format!(",UserId={user_id}"));
+    }
+    format!("Emby {value}")
+}
+
+/// The complete authentication header set for one server flavour.
+///
+/// This is the single place that knows the two protocols disagree. Returning a
+/// whole [`HeaderMap`] rather than one string is what lets Emby send its token in
+/// a second header without every caller knowing about it.
+pub(crate) fn authorization_headers(
+    server_type: ServerType, device_name: &str, device_id: &str, user_id: Option<&str>,
+    token: Option<&str>,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    // A bad header value is a caller-supplied device name, so report it as such
+    // rather than as a transport failure.
+    let invalid = || Error::Other("device name is not a valid header value".into());
+    match server_type {
+        ServerType::Emby => {
+            let authorization = emby_authorization(device_name, device_id, user_id);
+            headers.insert(
+                "X-Emby-authorization",
+                HeaderValue::from_str(&authorization).map_err(|_| invalid())?,
+            );
+            if let Some(token) = token.filter(|token| !token.is_empty()) {
+                headers.insert(
+                    "X-Emby-Token",
+                    HeaderValue::from_str(token).map_err(|_| invalid())?,
+                );
+            }
+        }
+        ServerType::Jellyfin => {
+            let authorization = jellyfin_authorization(device_name, device_id, user_id, token);
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                HeaderValue::from_str(&authorization).map_err(|_| invalid())?,
+            );
+            // Harmless for Jellyfin and keeps reverse proxies that only forward
+            // `X-Emby-Token` working, which is what the legacy client relied on.
+            if let Some(token) = token.filter(|token| !token.is_empty()) {
+                headers.insert(
+                    "X-Emby-Token",
+                    HeaderValue::from_str(token).map_err(|_| invalid())?,
+                );
+            }
+        }
+    }
+    Ok(headers)
+}
+
+/// Resolves the base URL every endpoint path is joined against.
+///
+/// Emby mounts its API under `/emby/`; Jellyfin uses the URL as given. Adding the
+/// prefix only once keeps a user who already typed `http://host/emby/` from
+/// landing on `/emby/emby/`.
+fn effective_base(server: &Url, server_type: ServerType) -> Result<Url> {
+    match server_type {
+        ServerType::Emby => {
+            // Emby's own admin UI hands out URLs that already end in `/emby`, so
+            // treat that as the base rather than appending a second prefix. This
+            // is deliberately more forgiving than the legacy `url.join("emby/")`,
+            // which produced `/emby/emby/`. The check is case-sensitive, so a
+            // `/Emby/` still doubles, exactly as it did before.
+            let already_prefixed = server.path().trim_end_matches('/').ends_with("/emby");
+            if already_prefixed {
+                Ok(server.clone())
+            } else {
+                Ok(server.join(EMBY_PATH_PREFIX)?)
+            }
+        }
+        ServerType::Jellyfin => Ok(server.clone()),
+    }
 }
 
 /// Normalises whatever the user typed into a base `Url`.
@@ -116,6 +211,10 @@ fn proxy_from_env() -> Option<String> {
 pub struct JellyfinClient {
     http: Client,
     server: Url,
+    /// Which protocol the server speaks. Every divergence between Emby and
+    /// Jellyfin (headers, base path, token query key, delete semantics) is
+    /// resolved by the transport, so endpoint methods stay server-agnostic.
+    server_type: ServerType,
     token: String,
     user_id: String,
     device_id: String,
@@ -136,6 +235,7 @@ impl std::fmt::Debug for JellyfinClient {
         // Never print the token: this type ends up in UI state and error logs.
         f.debug_struct("JellyfinClient")
             .field("server", &self.server.as_str())
+            .field("server_type", &self.server_type)
             .field("user_id", &self.user_id)
             .field("device_id", &self.device_id)
             .field("device_name", &self.device_name)
@@ -147,11 +247,19 @@ impl std::fmt::Debug for JellyfinClient {
 impl JellyfinClient {
     /// Creates a client with no credentials yet. Call [`Self::authenticate`] or
     /// [`Self::from_account`] before using the authenticated endpoints.
-    pub fn new(server: Url) -> Result<Self> {
+    ///
+    /// `server_type` is a required argument rather than a defaulted one: which
+    /// protocol the server speaks decides the header set, the base path and the
+    /// delete endpoints, and a wrong guess fails in confusing ways (a 404 on
+    /// every call, or a silently reinterpreted token). Callers that genuinely do
+    /// not know yet should probe with [`Self::public_server_info_at`] and pass
+    /// the type once it is established.
+    pub fn new(server: Url, server_type: ServerType) -> Result<Self> {
         let host = host_label(&server);
         Ok(Self {
             http: build_http_client()?,
             server,
+            server_type,
             token: String::new(),
             user_id: String::new(),
             device_id: String::new(),
@@ -166,9 +274,14 @@ impl JellyfinClient {
     }
 
     /// Resumes a persisted [`crate::models::Account`] without a round trip.
+    ///
+    /// [`crate::models::Account`] carries no server type today, so this falls
+    /// back to [`ServerType::default`] — the same `None → default` fallback the
+    /// legacy client used. Callers that know better must say so with
+    /// [`Self::with_server_type`].
     pub fn from_account(account: &crate::models::Account) -> Result<Self> {
         let server = normalize_server_url(&account.server_url)?;
-        let mut client = Self::new(server)?;
+        let mut client = Self::new(server, ServerType::default())?;
         client.token = account.access_token.clone();
         client.user_id = account.user_id.clone();
         // The legacy build persisted one device UUID for the whole install and
@@ -182,6 +295,18 @@ impl JellyfinClient {
 
     pub fn server(&self) -> &Url {
         &self.server
+    }
+
+    pub fn server_type(&self) -> ServerType {
+        self.server_type
+    }
+
+    pub fn is_jellyfin(&self) -> bool {
+        matches!(self.server_type, ServerType::Jellyfin)
+    }
+
+    pub fn is_emby(&self) -> bool {
+        matches!(self.server_type, ServerType::Emby)
     }
 
     pub fn access_token(&self) -> &str {
@@ -219,6 +344,15 @@ impl JellyfinClient {
 
     pub fn with_app_version(mut self, version: impl Into<String>) -> Self {
         self.app_version = version.into();
+        self
+    }
+
+    /// Declares which protocol this server speaks.
+    ///
+    /// For callers that learn the type after construction, e.g. an account list
+    /// that has not yet stored the field.
+    pub fn with_server_type(mut self, server_type: ServerType) -> Self {
+        self.server_type = server_type;
         self
     }
 
@@ -260,22 +394,13 @@ impl JellyfinClient {
         &self.next_up_dates
     }
 
-    fn authorization(&self) -> String {
-        authorization_header(
-            &self.device_name,
-            &self.device_id,
-            Some(&self.user_id),
-            Some(&self.token),
-        )
-    }
-
-    /// Resolves an endpoint path against the server root.
+    /// Resolves an endpoint path against the base URL for this server flavour.
     ///
     /// Paths are always relative and never start with `/`: `Url::join` treats a
     /// leading slash as root-relative, which happens to work here but silently
-    /// breaks any deployment under a sub-path.
-    fn endpoint(&self, path: &str) -> Result<Url> {
-        Ok(self.server.join(path.trim_start_matches('/'))?)
+    /// breaks any deployment under a sub-path (including Emby's `/emby/`).
+    pub(crate) fn endpoint(&self, path: &str) -> Result<Url> {
+        Ok(effective_base(&self.server, self.server_type)?.join(path.trim_start_matches('/'))?)
     }
 
     /// The absolute URL of a path the server handed back, e.g. a
@@ -290,21 +415,17 @@ impl JellyfinClient {
 
     pub(crate) fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let url = self.endpoint(path)?;
-        Ok(self.http.request(method, url).headers(self.headers()))
+        Ok(self.http.request(method, url).headers(self.headers()?))
     }
 
-    fn headers(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        // Both are acceptable to Jellyfin; `Authorization` is the documented one
-        // and `X-Emby-Token` keeps older reverse-proxy configs working.
-        if let Ok(value) = HeaderValue::from_str(&self.authorization()) {
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-        }
-        if !self.token.is_empty()
-            && let Ok(value) = HeaderValue::from_str(&self.token)
-        {
-            headers.insert("X-Emby-Token", value);
-        }
+    fn headers(&self) -> Result<HeaderMap> {
+        let mut headers = authorization_headers(
+            self.server_type,
+            &self.device_name,
+            &self.device_id,
+            Some(&self.user_id),
+            Some(&self.token),
+        )?;
         headers.insert(
             reqwest::header::ACCEPT,
             HeaderValue::from_static("application/json"),
@@ -313,19 +434,19 @@ impl JellyfinClient {
             "X-Application-Id",
             HeaderValue::from_str(&self.app_name).unwrap_or_else(|_| HeaderValue::from_static("")),
         );
-        headers
+        Ok(headers)
     }
 
     /// Unauthenticated request builder, for the handshake endpoints.
-    fn unauth_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+    pub(crate) fn unauth_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let url = self.endpoint(path)?;
-        let authorization = authorization_header(&self.device_name, &self.device_id, None, None);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            HeaderValue::from_str(&authorization)
-                .map_err(|_| Error::Other("device name is not a valid header value".into()))?,
-        );
+        let mut headers = authorization_headers(
+            self.server_type,
+            &self.device_name,
+            &self.device_id,
+            None,
+            None,
+        )?;
         headers.insert(
             reqwest::header::ACCEPT,
             HeaderValue::from_static("application/json"),
@@ -394,6 +515,65 @@ impl JellyfinClient {
         Ok(())
     }
 
+    /// The method and path that remove one member of a per-user state
+    /// collection.
+    ///
+    /// Emby will not accept `DELETE` on `PlayedItems/{id}` or `FavoriteItems/{id}`
+    /// and expects a `POST` to a `.../Delete` sub-path instead; Jellyfin takes the
+    /// plain `DELETE`. This is the single place that knows that.
+    ///
+    /// Not every `DELETE` in this client needs the treatment: `ScheduledTasks` and
+    /// the playlist endpoints behave the same on both servers, so only the two
+    /// per-user state collections are routed through [`Self::delete_state`].
+    pub(crate) fn state_delete_request(&self, path: &str) -> (Method, String) {
+        let path = path.trim_end_matches('/');
+        match self.server_type {
+            ServerType::Emby => (Method::POST, format!("{path}/Delete")),
+            ServerType::Jellyfin => (Method::DELETE, path.to_string()),
+        }
+    }
+
+    /// Removes one member of a per-user state collection, using whichever
+    /// verb-and-path pair [`Self::state_delete_request`] picks for this server.
+    ///
+    /// Endpoints call this with the Jellyfin-shaped path and stay
+    /// server-agnostic.
+    pub(crate) async fn delete_state(&self, path: &str, query: &QueryPairs) -> Result<()> {
+        match self.server_type {
+            // The Emby POST answers with the removed item; its body is not ours to
+            // decode, so it is discarded here just like every other empty POST.
+            ServerType::Emby => {
+                let (_, path) = self.state_delete_request(path);
+                self.post_empty(&path, query, &serde_json::json!({})).await
+            }
+            ServerType::Jellyfin => self.delete(path, query).await,
+        }
+    }
+
+    /// The access-token query parameter name.
+    ///
+    /// mpv and the image loader cannot set headers, so the token has to ride in
+    /// the URL; Emby spells the key `api_key`, Jellyfin `ApiKey`. Treat any URL
+    /// built with this as a secret.
+    pub(crate) fn api_key_param(&self) -> &'static str {
+        match self.server_type {
+            ServerType::Emby => API_KEY_EMBY,
+            ServerType::Jellyfin => API_KEY_JELLYFIN,
+        }
+    }
+
+    /// Rejects a feature this server type does not implement.
+    ///
+    /// Returning an empty result instead would make the UI render a blank shelf
+    /// or a missing skip button as though the library were empty, which is a
+    /// different claim from "this server cannot do that".
+    pub(crate) fn unsupported<T>(&self, feature: &'static str) -> Result<T> {
+        Err(Error::Unsupported {
+            feature,
+            server_type: self.server_type,
+        })
+    }
+
     /// GETs raw bytes, for images.
     pub(crate) async fn get_bytes(&self, path: &str, query: &QueryPairs) -> Result<Vec<u8>> {
         let builder = self.request(Method::GET, path)?.query(&query.pairs());
@@ -449,8 +629,13 @@ impl JellyfinClient {
     }
 
     /// `GET System/Info/Public` on a server we have no session for yet.
-    pub async fn public_server_info_at(server: Url) -> Result<crate::models::PublicServerInfo> {
-        let client = Self::new(server)?;
+    ///
+    /// The type must be supplied because it decides the base path the probe is
+    /// sent to; there is no way to discover it without knowing where to ask.
+    pub async fn public_server_info_at(
+        server: Url, server_type: ServerType,
+    ) -> Result<crate::models::PublicServerInfo> {
+        let client = Self::new(server, server_type)?;
         let builder = client.unauth_request(Method::GET, "System/Info/Public")?;
         let response = client.send(builder).await?;
         decode_body(response).await

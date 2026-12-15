@@ -21,6 +21,10 @@ use tsukimi_core::{
     models::Account,
     settings::SettingsHandle,
 };
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 /// A remote request's progress, as a screen needs to render it.
 ///
@@ -73,11 +77,14 @@ impl<T> Load<T> {
 /// where the copy lives, so the strings are translatable in one place.
 pub fn describe(error: &Error) -> String {
     match error {
-        Error::NotAuthenticated => "The session expired. Sign in again.".to_string(),
+        Error::NotAuthenticated => t("The session expired. Sign in again."),
         Error::Authentication(message) => message.clone(),
-        Error::Server { status: 404, .. } => "The server has no such item.".to_string(),
-        Error::Server { status, .. } => format!("The server returned an error ({status})."),
-        Error::Http(_) => "Could not reach the server.".to_string(),
+        Error::Server { status: 404, .. } => t("The server has no such item."),
+        Error::Server { status, .. } => t_fmt(
+            "The server returned an error ({status}).",
+            &[("status", &status.to_string())],
+        ),
+        Error::Http(_) => t("Could not reach the server."),
         other => other.to_string(),
     }
 }

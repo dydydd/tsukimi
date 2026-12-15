@@ -4,6 +4,7 @@
 //! plus tokio, so both the GPUI frontend and any future frontend can use it.
 
 pub mod client;
+pub mod danmaku;
 pub mod error;
 pub mod models;
 pub mod settings;

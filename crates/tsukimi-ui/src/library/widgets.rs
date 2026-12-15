@@ -28,6 +28,10 @@ use tsukimi_core::{
     },
     models::MediaItem,
 };
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 use super::{
     data::Session,
@@ -410,7 +414,7 @@ impl Rail {
                                 .cursor_pointer()
                                 .id("rail-more")
                                 .on_click(move |_, _, cx| nav.go(route.clone(), cx))
-                                .child("More"),
+                                .child(t("More")),
                         )
                     }),
             )
@@ -543,7 +547,7 @@ pub fn list_row(
                 div()
                     .text_xs()
                     .text_color(theme.accent)
-                    .child(format!("Resume {}", format_seconds(resume))),
+                    .child(t_fmt("Resume {time}", &[("time", &format_seconds(resume))])),
             )
         })
         .when(!runtime.is_empty(), |this| {
@@ -591,7 +595,7 @@ pub fn spinner(theme: Theme) -> AnyElement {
         .py_8()
         .text_sm()
         .text_color(theme.text_muted)
-        .child("Loading…")
+        .child(t("Loading…"))
         .into_any_element()
 }
 
@@ -621,7 +625,7 @@ pub fn error_block(message: &str, theme: Theme) -> AnyElement {
             div()
                 .text_sm()
                 .text_color(theme.text)
-                .child("Something went wrong"),
+                .child(t("Something went wrong")),
         )
         .child(
             div()

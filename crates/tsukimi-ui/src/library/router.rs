@@ -6,6 +6,8 @@
 //! a back/forward history of routes. Views are rebuilt from their route, so the
 //! history never holds widget pointers that could go stale.
 
+use tsukimi_platform::i18n::t;
+
 /// One destination in the shell.
 ///
 /// Payloads are owned `String`s rather than model references: a route outlives
@@ -39,17 +41,20 @@ pub enum Route {
 
 impl Route {
     /// The text shown in the content header.
+    ///
+    /// A library's own name is server data and is shown as the server spelled
+    /// it; every fixed destination is translated.
     pub fn title(&self) -> String {
         match self {
-            Route::Home => "Home".into(),
-            Route::Favorites => "Favourites".into(),
-            Route::Search { .. } => "Search".into(),
+            Route::Home => t("Home"),
+            Route::Favorites => t("Favourites"),
+            Route::Search { .. } => t("Search"),
             Route::Library { name, .. } => name.clone(),
-            Route::Detail { .. } => "Details".into(),
-            Route::Servers => "Servers".into(),
-            Route::AddServer => "Add Server".into(),
-            Route::AccountSettings => "Account".into(),
-            Route::AppSettings => "Settings".into(),
+            Route::Detail { .. } => t("Details"),
+            Route::Servers => t("Servers"),
+            Route::AddServer => t("Add Server"),
+            Route::AccountSettings => t("Account"),
+            Route::AppSettings => t("Settings"),
         }
     }
 

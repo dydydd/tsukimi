@@ -235,7 +235,15 @@ impl JellyfinClient {
     ///
     /// `next_up_date_cutoff` keeps the shelf from surfacing episodes from years
     /// ago; pass [`Self::next_up_date_cutoff`].
+    ///
+    /// Emby has no library-wide next-up endpoint and the legacy client refused to
+    /// synthesise one, so this reports [`Error::Unsupported`] rather than an empty
+    /// shelf. The per-series [`Self::series_next_up`] *is* available on Emby: only
+    /// `get_next_up`/`get_next_up_merged` were ever guarded.
     pub async fn next_up(&self, limit: u32, next_up_date_cutoff: &str) -> Result<List<MediaItem>> {
+        if !self.is_jellyfin() {
+            return self.unsupported("library-wide next up");
+        }
         let query = QueryPairs::new()
             .push("Limit", limit.to_string())
             .push(
@@ -281,9 +289,15 @@ impl JellyfinClient {
     /// cannot merge them for us: `Shows/NextUp` does not carry a last-played date
     /// at all. The GTK client fetched one extra episode per series to recover it,
     /// and so does this, behind a two-hour cache.
+    ///
+    /// Emby is rejected for the same reason as [`Self::next_up`], and before any
+    /// request is sent.
     pub async fn next_up_merged(
         &self, limit: u32, next_up_date_cutoff: &str,
     ) -> Result<List<MediaItem>> {
+        if !self.is_jellyfin() {
+            return self.unsupported("merged next up");
+        }
         let (resume, next_up) =
             tokio::try_join!(self.resume(limit), self.next_up(limit, next_up_date_cutoff))?;
 

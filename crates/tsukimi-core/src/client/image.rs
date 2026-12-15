@@ -212,7 +212,7 @@ impl JellyfinClient {
         let mut parsed = url::Url::parse(&url)?;
         parsed
             .query_pairs_mut()
-            .append_pair("ApiKey", self.access_token());
+            .append_pair(self.api_key_param(), self.access_token());
         Ok(parsed.to_string())
     }
 

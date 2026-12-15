@@ -131,12 +131,13 @@ impl Intensity {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// The translated label for the intensity control.
+    pub fn label(self) -> String {
         match self {
-            Intensity::Quarter => "Quarter",
-            Intensity::Half => "Half",
-            Intensity::Full => "Full",
-            Intensity::Overlay => "Overlay",
+            Intensity::Quarter => tsukimi_platform::i18n::t("Quarter"),
+            Intensity::Half => tsukimi_platform::i18n::t("Half"),
+            Intensity::Full => tsukimi_platform::i18n::t("Full"),
+            Intensity::Overlay => tsukimi_platform::i18n::t("Overlay"),
         }
     }
 }

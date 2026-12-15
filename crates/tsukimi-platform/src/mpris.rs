@@ -57,17 +57,13 @@ use std::{
 };
 
 use mpris_server::{
-    LoopStatus,
     Metadata,
-    PlaybackStatus,
     PlayerInterface,
     Property,
     RootInterface,
     Server,
     Signal,
-    Time,
     TrackId,
-    Volume,
     zbus::{
         self,
         fdo,
@@ -86,6 +82,18 @@ use crate::desktop::{
     MPRIS_BUS_SUFFIX,
     SUPPORTED_MIME_TYPES,
     SUPPORTED_URI_SCHEMES,
+};
+
+// `PlaybackSnapshot`, `Command` and `MprisHost` are this module's public API, so
+// an implementor in another crate has to be able to name the value types those
+// types carry. Re-exporting them keeps the dependency graph
+// `ui -> platform -> mpris-server` instead of forcing every implementor to
+// depend on `mpris-server` directly.
+pub use mpris_server::{
+    LoopStatus,
+    PlaybackStatus,
+    Time,
+    Volume,
 };
 
 /// Object-path prefix for `mpris:trackid`.

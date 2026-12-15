@@ -69,6 +69,12 @@ use crate::{
     media::danmaku::Danmaku,
     theme::Theme,
 };
+use tsukimi_platform::i18n::{
+    t,
+    t_error,
+    t_fmt,
+    tn,
+};
 
 /// The medium, as dandanplay names it.
 ///
@@ -124,19 +130,20 @@ impl AnimeType {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// The translated chip label.
+    pub fn label(self) -> String {
         match self {
-            AnimeType::TvSeries => "TV series",
-            AnimeType::TvSpecial => "TV special",
-            AnimeType::Ova => "OVA",
-            AnimeType::Movie => "Movie",
-            AnimeType::MusicVideo => "Music video",
-            AnimeType::Web => "Web",
-            AnimeType::Other => "Other",
-            AnimeType::JpMovie => "Japanese movie",
-            AnimeType::JpDrama => "Japanese drama",
-            AnimeType::TmdbTv => "TMDb TV",
-            AnimeType::TmdbMovie => "TMDb movie",
+            AnimeType::TvSeries => t("TV series"),
+            AnimeType::TvSpecial => t("TV special"),
+            AnimeType::Ova => t("OVA"),
+            AnimeType::Movie => t("Movie"),
+            AnimeType::MusicVideo => t("Music video"),
+            AnimeType::Web => t("Web"),
+            AnimeType::Other => t("Other"),
+            AnimeType::JpMovie => t("Japanese movie"),
+            AnimeType::JpDrama => t("Japanese drama"),
+            AnimeType::TmdbTv => t("TMDb TV"),
+            AnimeType::TmdbMovie => t("TMDb movie"),
         }
     }
 
@@ -206,18 +213,20 @@ impl DanmakuStatus {
     /// produced.
     pub fn summary(&self) -> String {
         match self {
-            DanmakuStatus::Idle => "Danmaku".to_string(),
-            DanmakuStatus::Disabled => "Danmaku off".to_string(),
-            DanmakuStatus::Searching => "Searching…".to_string(),
-            DanmakuStatus::Loading => "Loading comments…".to_string(),
-            DanmakuStatus::Loaded { count, title } => {
-                format!("{count} comments · {title} (auto-matched)")
-            }
-            DanmakuStatus::ManualLoaded { count, title } => {
-                format!("{count} comments · {title} (matched by you)")
-            }
-            DanmakuStatus::NoMatching => "No matching danmaku found".to_string(),
-            DanmakuStatus::Unavailable => "Danmaku service unavailable".to_string(),
+            DanmakuStatus::Idle => t("Danmaku"),
+            DanmakuStatus::Disabled => t("Danmaku off"),
+            DanmakuStatus::Searching => t("Searching…"),
+            DanmakuStatus::Loading => t("Loading comments…"),
+            DanmakuStatus::Loaded { count, title } => t_fmt(
+                "{count} comments · {title} (auto-matched)",
+                &[("count", &count.to_string()), ("title", title)],
+            ),
+            DanmakuStatus::ManualLoaded { count, title } => t_fmt(
+                "{count} comments · {title} (matched by you)",
+                &[("count", &count.to_string()), ("title", title)],
+            ),
+            DanmakuStatus::NoMatching => t("No matching danmaku found"),
+            DanmakuStatus::Unavailable => t("Danmaku service unavailable"),
         }
     }
 
@@ -432,7 +441,7 @@ impl DanmakuSearch {
     pub fn validate_query(&self) -> Result<String, String> {
         let query = self.query.trim().to_string();
         if query.chars().count() < 2 {
-            return Err("Enter at least two characters".to_string());
+            return Err(t("Enter at least two characters"));
         }
         Ok(query)
     }
@@ -440,14 +449,14 @@ impl DanmakuSearch {
     /// Runs the title search.
     pub fn search(&mut self, cx: &mut Context<Self>) {
         let Ok(query) = self.validate_query() else {
-            self.notice = Some("Enter at least two characters".to_string());
+            self.notice = Some(t("Enter at least two characters"));
             return;
         };
 
         let Some(catalog) = self.catalog.clone() else {
             // No client: this is the legacy `SecretNotExist` path.
             self.status = DanmakuStatus::Unavailable;
-            self.notice = Some("No danmaku service is configured".to_string());
+            self.notice = Some(t("No danmaku service is configured"));
             return;
         };
 
@@ -464,7 +473,7 @@ impl DanmakuSearch {
                         view.results = results;
                         if empty {
                             view.status = DanmakuStatus::NoMatching;
-                            view.notice = Some("No matching anime found".to_string());
+                            view.notice = Some(t("No matching anime found"));
                         } else {
                             // Back to idle so the status line does not claim comments
                             // are loaded when they are only found.
@@ -473,7 +482,7 @@ impl DanmakuSearch {
                     }
                     Err(error) => {
                         view.status = DanmakuStatus::Unavailable;
-                        view.notice = Some(format!("Search failed: {error}"));
+                        view.notice = Some(t_error("Search failed", error));
                     }
                 }
                 cx.notify();
@@ -506,11 +515,11 @@ impl DanmakuSearch {
                         view.episodes = episodes;
                         view.status = DanmakuStatus::Idle;
                         if empty {
-                            view.notice = Some("No episodes found".to_string());
+                            view.notice = Some(t("No episodes found"));
                         }
                     }
                     Err(error) => {
-                        view.notice = Some(format!("Failed to load episodes: {error}"));
+                        view.notice = Some(t_error("Failed to load episodes", error));
                         view.pane = SearchPane::Search;
                     }
                 }
@@ -564,11 +573,11 @@ impl DanmakuSearch {
                     }
                     Ok(_) => {
                         view.status = DanmakuStatus::NoMatching;
-                        view.notice = Some("No danmaku found".to_string());
+                        view.notice = Some(t("No danmaku found"));
                     }
                     Err(error) => {
                         view.status = DanmakuStatus::Unavailable;
-                        view.notice = Some(format!("Failed to load danmaku: {error}"));
+                        view.notice = Some(t_error("Failed to load danmaku", error));
                     }
                 }
                 cx.notify();
@@ -662,7 +671,7 @@ impl Render for DanmakuSearch {
                 .text_size(px(14.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.text)
-                .child("Danmaku"),
+                .child(t("Danmaku")),
         );
 
         panel = panel.child(status_line(&self.status, theme));
@@ -713,7 +722,7 @@ impl DanmakuSearch {
                             theme.text
                         })
                         .child(if self.query.is_empty() {
-                            SharedString::from("Search title…")
+                            SharedString::from(t("Search title…"))
                         } else {
                             SharedString::from(self.query.clone())
                         }),
@@ -733,7 +742,7 @@ impl DanmakuSearch {
                         .child(if busy {
                             SharedString::from("…")
                         } else {
-                            SharedString::from("Search")
+                            SharedString::from(t("Search"))
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.status.is_busy() {
@@ -783,7 +792,7 @@ impl DanmakuSearch {
                 div()
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
-                    .child("Search for the title, then pick the episode."),
+                    .child(t("Search for the title, then pick the episode.")),
             );
         }
 
@@ -791,7 +800,10 @@ impl DanmakuSearch {
         for title in &self.results {
             let candidate = title.clone();
             let detail = match title.episode_count {
-                Some(count) => format!("{count} episodes"),
+                Some(count) => t_fmt(
+                    tn("{count} episode", "{count} episodes", count as u64),
+                    &[("count", &count.to_string())],
+                ),
                 None => title.anime_type.clone().unwrap_or_else(|| "—".to_string()),
             };
             list = list.child(
@@ -834,7 +846,7 @@ impl DanmakuSearch {
             .open_title
             .as_ref()
             .map(|title| title.title.clone())
-            .unwrap_or_else(|| "Episodes".to_string());
+            .unwrap_or_else(|| t("Episodes"));
 
         panel = panel.child(
             div()
@@ -850,7 +862,7 @@ impl DanmakuSearch {
                         .cursor_pointer()
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
-                        .child("← Back")
+                        .child(t("← Back"))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_episodes();
                             cx.notify();
@@ -870,9 +882,9 @@ impl DanmakuSearch {
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
                     .child(if busy {
-                        SharedString::from("Loading…")
+                        SharedString::from(t("Loading…"))
                     } else {
-                        SharedString::from("No episodes")
+                        SharedString::from(t("No episodes"))
                     }),
             );
         }
@@ -898,12 +910,153 @@ impl DanmakuSearch {
                         // Comments go to whoever the caller wired up; for now the
                         // panel only records that the fetch started. The player
                         // consumes `apply_episode`'s callback.
-                        view.notice = Some(format!("Loading {}…", candidate.title));
+                        view.notice =
+                            Some(t_fmt("Loading {title}…", &[("title", &candidate.title)]));
                         cx.notify();
                     })),
             );
         }
         panel.child(list)
+    }
+}
+
+/// Bridges [`tsukimi_core::danmaku`] to this module's [`DanmakuCatalog`].
+///
+/// This is the only place the two crates meet: `tsukimi-core` cannot name
+/// `DanmakuCatalog` (it must not depend on the UI), so the trait is implemented
+/// here on a wrapper instead. Everything but the type conversion is a pass-through,
+/// deliberately — the network, the signing and the wire parsing belong to core.
+///
+/// Acquire one with [`DanmakuService::from_env`], which returns `None` when no
+/// credential is configured. The dialog then keeps `catalog: None` and reports
+/// [`DanmakuStatus::Unavailable`], which is the honest state: nothing is wrong with
+/// the search, there is simply no service to ask.
+#[derive(Debug, Clone)]
+pub struct DanmakuService {
+    catalog: tsukimi_core::danmaku::DanmakuCatalog,
+}
+
+impl DanmakuService {
+    /// Wraps a core catalog built from an explicit credential pair.
+    pub fn new(catalog: tsukimi_core::danmaku::DanmakuCatalog) -> Self {
+        Self { catalog }
+    }
+
+    /// Builds the service from the environment, or reports why it cannot.
+    ///
+    /// Returns `Err(message)` rather than `None` when a credential *is* present but
+    /// unusable, so the dialog can put the reason in its notice line instead of
+    /// claiming nothing is configured.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match tsukimi_core::danmaku::DanmakuCatalog::from_env() {
+            Some(Ok(catalog)) => Ok(Some(Self::new(catalog))),
+            Some(Err(error)) => Err(error.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    /// The service as the dialog wants it.
+    pub fn as_catalog(service: Self) -> std::sync::Arc<dyn DanmakuCatalog> {
+        std::sync::Arc::new(service)
+    }
+}
+
+/// The UI's [`AnimeType`] as the core's.
+///
+/// The UI enum predates the core one and drives a dropdown by index, so it stays
+/// as it is; this is the one translation. Exhaustive on purpose: adding a variant
+/// to either enum becomes a compile error rather than a silent wrong-medium search.
+fn to_core_anime_type(anime_type: AnimeType) -> tsukimi_core::danmaku::AnimeType {
+    use tsukimi_core::danmaku::AnimeType as Core;
+
+    match anime_type {
+        AnimeType::TvSeries => Core::TvSeries,
+        AnimeType::TvSpecial => Core::TvSpecial,
+        AnimeType::Ova => Core::Ova,
+        AnimeType::Movie => Core::Movie,
+        AnimeType::MusicVideo => Core::MusicVideo,
+        AnimeType::Web => Core::Web,
+        AnimeType::Other => Core::Other,
+        AnimeType::JpMovie => Core::JpMovie,
+        AnimeType::JpDrama => Core::JpDrama,
+        AnimeType::TmdbTv => Core::TmdbTv,
+        AnimeType::TmdbMovie => Core::TmdbMovie,
+    }
+}
+
+/// A core comment as the overlay's type.
+fn to_danmaku(comment: tsukimi_core::danmaku::DanmakuComment) -> Danmaku {
+    use tsukimi_core::danmaku::DanmakuMode as Core;
+
+    Danmaku {
+        content: comment.content,
+        // Core already converted the API's seconds to milliseconds; reusing the
+        // field name here would invite a second, wrong conversion.
+        start: comment.start_ms,
+        color: crate::media::DanmakuColor::from_rgb(comment.color),
+        mode: match comment.mode {
+            Core::Scroll => crate::media::DanmakuMode::Scroll,
+            Core::TopCenter => crate::media::DanmakuMode::TopCenter,
+            Core::BottomCenter => crate::media::DanmakuMode::BottomCenter,
+        },
+    }
+}
+
+impl DanmakuCatalog for DanmakuService {
+    fn search_titles(
+        &self, keyword: String, anime_type: AnimeType,
+    ) -> CatalogFuture<'_, Result<Vec<MatchCandidate>, String>> {
+        let catalog = self.catalog.clone();
+        Box::pin(async move {
+            catalog
+                .search_titles(keyword, to_core_anime_type(anime_type))
+                .await
+                .map(|matches| {
+                    matches
+                        .into_iter()
+                        .map(|matched| MatchCandidate {
+                            id: matched.mid,
+                            title: matched.title,
+                            episode_count: matched.episode_count,
+                            anime_type: matched.anime_type,
+                        })
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn list_episodes(
+        &self, title_id: i64,
+    ) -> CatalogFuture<'_, Result<Vec<EpisodeCandidate>, String>> {
+        let catalog = self.catalog.clone();
+        Box::pin(async move {
+            catalog
+                .list_episodes(title_id)
+                .await
+                .map(|episodes| {
+                    episodes
+                        .into_iter()
+                        .map(|episode| EpisodeCandidate {
+                            episode_id: episode.episode_id,
+                            title: episode.title,
+                            episode_number: episode.episode_number,
+                        })
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn fetch_comments(&self, episode_id: i64) -> CatalogFuture<'_, Result<Vec<Danmaku>, String>> {
+        let catalog = self.catalog.clone();
+        Box::pin(async move {
+            catalog
+                .fetch_comments(episode_id)
+                .await
+                .map(|comments| comments.into_iter().map(to_danmaku).collect())
+                .map_err(|error| error.to_string())
+        })
     }
 }
 
@@ -993,8 +1146,23 @@ mod tests {
             count: 12,
             title: "Show".into(),
         };
-        assert!(auto.summary().contains("auto-matched"));
-        assert!(manual.summary().contains("matched by you"));
+        // The wording is translated, so the marker is compared through the same
+        // msgid rather than an English literal.
+        let auto_marker = t_fmt(
+            "{count} comments · {title} (auto-matched)",
+            &[("count", "12"), ("title", "Show")],
+        );
+        let manual_marker = t_fmt(
+            "{count} comments · {title} (matched by you)",
+            &[("count", "12"), ("title", "Show")],
+        );
+        assert_eq!(auto.summary(), auto_marker);
+        assert_eq!(manual.summary(), manual_marker);
+        assert_ne!(
+            auto.summary(),
+            manual.summary(),
+            "an auto match and a manual pick must read differently"
+        );
         assert!(auto.summary().contains("12"));
     }
 
@@ -1189,5 +1357,85 @@ mod tests {
         let success = StatusTone::Success.color(theme);
         let error = StatusTone::Error.color(theme);
         assert_ne!(success, error, "success and error must not look alike");
+    }
+
+    #[test]
+    fn every_ui_anime_type_has_a_core_counterpart() {
+        // `to_core_anime_type` is exhaustive, so this only guards against the two
+        // enums drifting in *meaning*: each UI variant must map to the core
+        // variant carrying the same wire token the UI's `api_name` reports.
+        for anime_type in AnimeType::ALL {
+            let core = to_core_anime_type(anime_type);
+            assert_eq!(
+                core.api_name(),
+                anime_type.api_name(),
+                "{anime_type:?} maps to a different medium"
+            );
+        }
+    }
+
+    #[test]
+    fn a_core_comment_converts_to_the_overlay_type() {
+        let converted = to_danmaku(tsukimi_core::danmaku::DanmakuComment {
+            content: "hello".into(),
+            start_ms: 12_340.0,
+            color: 0x00FF_0000,
+            mode: tsukimi_core::danmaku::DanmakuMode::TopCenter,
+        });
+
+        assert_eq!(converted.content, "hello");
+        assert_eq!(
+            converted.start, 12_340.0,
+            "core speaks milliseconds and the overlay expects milliseconds"
+        );
+        assert_eq!(
+            (converted.color.r, converted.color.g, converted.color.b),
+            (255, 0, 0)
+        );
+        assert_eq!(converted.mode, crate::media::DanmakuMode::TopCenter);
+    }
+
+    #[test]
+    fn every_core_mode_converts_to_the_matching_overlay_mode() {
+        use tsukimi_core::danmaku::DanmakuMode as Core;
+
+        let convert = |mode| {
+            to_danmaku(tsukimi_core::danmaku::DanmakuComment {
+                content: "x".into(),
+                start_ms: 0.0,
+                color: 0,
+                mode,
+            })
+            .mode
+        };
+
+        assert_eq!(convert(Core::Scroll), crate::media::DanmakuMode::Scroll);
+        assert_eq!(
+            convert(Core::TopCenter),
+            crate::media::DanmakuMode::TopCenter
+        );
+        assert_eq!(
+            convert(Core::BottomCenter),
+            crate::media::DanmakuMode::BottomCenter
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_service_is_absent_not_failing() {
+        // The environment in CI carries no credential, so this exercises the
+        // realistic open-source state: no service, and the dialog left to report
+        // `Unavailable` rather than a bogus empty result.
+        if std::env::var(tsukimi_core::danmaku::APPID_ENV).is_ok()
+            || std::env::var(tsukimi_core::danmaku::SECRET_ENV).is_ok()
+        {
+            return;
+        }
+
+        assert!(
+            DanmakuService::from_env()
+                .expect("no credential is not a failure")
+                .is_none(),
+            "without a credential there must be no service"
+        );
     }
 }

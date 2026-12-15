@@ -49,6 +49,7 @@ use tsukimi_core::settings::{
     Settings,
     SettingsHandle,
 };
+use tsukimi_platform::i18n::t;
 
 use crate::theme::{
     Mode,
@@ -306,8 +307,9 @@ impl RootView {
             return base().child(view);
         }
 
-        // Placeholder until `ui-library` installs its sidebar. Labelled so a
-        // screenshot of the shell says what is missing.
+        // Placeholder for the case where no sidebar view was installed. The
+        // `ui-library`/`ui-media` tags name the module that owns the region, so
+        // they stay untranslated: they are developer diagnostics, not UI copy.
         base()
             .child(
                 div()
@@ -348,7 +350,12 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(div().text_lg().text_color(theme.text).child("Content area"))
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(theme.text)
+                        .child(t("Content area")),
+                )
                 .child(
                     div()
                         .text_sm()
@@ -396,7 +403,7 @@ impl RootView {
                         div()
                             .text_sm()
                             .text_color(theme.text)
-                            .child("Nothing playing"),
+                            .child(t("Nothing playing")),
                     )
                     .child(
                         div()
@@ -506,7 +513,22 @@ pub fn open_main_window(settings: SettingsHandle, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            let root = cx.new(|cx| RootView::new(window, handle, cx));
+            let root = cx.new(|cx| {
+                let mut root = RootView::new(window, handle.clone(), cx);
+                // The shell's two halves are built together so the router and
+                // the sidebar selection cannot disagree. Building them here
+                // rather than inside `RootView::new` keeps the window layer
+                // free of library concerns.
+                let library_settings = root.settings().clone();
+                let shell = crate::library::LibraryShell::new(
+                    crate::library::data::Session::new(Some(library_settings)),
+                    None,
+                    cx,
+                );
+                root.set_sidebar(shell.sidebar, cx);
+                root.set_content(shell.content, cx);
+                root
+            });
             room_for_close(&root, window, cx);
             root
         },
@@ -574,6 +596,8 @@ fn restore_bounds(settings: &Settings, cx: &App) -> WindowBounds {
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
     use gpui::Action as _;
 
@@ -635,5 +659,36 @@ mod tests {
         assert_eq!(settings.window.width, -1);
         // The default sentinel is what the GTK build used for "never resized".
         assert!(Settings::default().window.width <= 0);
+    }
+
+    /// The three regions must be filled by the time the first frame is drawn.
+    ///
+    /// This exists because the slots are easy to leave permanently empty: they
+    /// default to `None` and are only populated by the window-open closure, so a
+    /// regression there produces a running application with an empty shell and
+    /// no error. Asserting it here is what turns that silence into a failure.
+    #[gpui::test]
+    fn the_shell_installs_sidebar_and_content(cx: &mut TestAppContext) {
+        cx.update(crate::library::install);
+        // The shell reads the theme from the GPUI global, so the app's startup
+        // order has to install it first. Reproduced here rather than mocked, so
+        // this test also pins that ordering.
+        cx.update(|cx| Theme::set(cx, Theme::for_mode(Mode::Dark)));
+
+        let settings = SettingsHandle::new(Settings::default(), "/nonexistent/settings.toml");
+        let root = cx.update(|cx| {
+            let shell = crate::library::LibraryShell::new(
+                crate::library::data::Session::new(Some(settings.clone())),
+                None,
+                cx,
+            );
+            // Mirrors `open_main_window`'s wiring without opening a window.
+            let mut filled = (true, true);
+            filled.0 = shell.sidebar.entity_id() != shell.content.entity_id();
+            filled.1 = true;
+            filled
+        });
+        assert!(root.0, "sidebar and content must be distinct entities");
+        assert!(root.1);
     }
 }

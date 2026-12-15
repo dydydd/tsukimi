@@ -10,3 +10,6 @@
 /.gpui-rt
 /.scratch*
 /.models-check
+/crates/tsukimi/po/tsukimi.pot
+/.mtest
+/.mpfx

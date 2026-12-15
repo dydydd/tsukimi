@@ -708,15 +708,24 @@ pub fn bind_keys(cx: &mut App) {
 
 /// A labelled field with its label above it, which is the shape every form here
 /// uses.
+/// A field with its caption above it.
+///
+/// The label is `impl Into<SharedString>` rather than `&'static str` because it
+/// is a translated string, which is owned at every call site.
 pub fn labelled(
-    label: &'static str, input: gpui::Entity<TextInput>, theme: Theme,
+    label: impl Into<SharedString>, input: gpui::Entity<TextInput>, theme: Theme,
 ) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .gap_1()
         .w_full()
-        .child(div().text_xs().text_color(theme.text_muted).child(label))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(label.into()),
+        )
         .child(input)
 }
 

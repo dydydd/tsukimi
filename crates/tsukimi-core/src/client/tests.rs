@@ -15,6 +15,7 @@ use crate::models::{
     MediaSegmentType,
     MediaSource,
     MediaStream,
+    ServerType,
     SimpleListItem,
     UserData,
 };
@@ -22,9 +23,35 @@ use url::Url;
 
 fn client() -> JellyfinClient {
     let server = normalize_server_url("https://jellyfin.example.com").unwrap();
-    JellyfinClient::new(server)
+    JellyfinClient::new(server, ServerType::Jellyfin)
         .unwrap()
         .with_device("device-id-123", "TestHost")
+}
+
+/// An Emby client over the same host, so a test that asserts one thing about
+/// each server differs only in the protocol.
+fn emby_client() -> JellyfinClient {
+    let server = normalize_server_url("https://emby.example.com").unwrap();
+    JellyfinClient::new(server, ServerType::Emby)
+        .unwrap()
+        .with_device("device-id-123", "TestHost")
+        .with_server_type(ServerType::Emby)
+}
+
+/// A Jellyfin client whose credentials are set, for the authenticated
+/// request-shape assertions.
+fn loyal_client(server_type: ServerType) -> JellyfinClient {
+    let mut client = match server_type {
+        ServerType::Emby => emby_client(),
+        ServerType::Jellyfin => client(),
+    };
+    client.restore_session(&Account {
+        server_url: client.server().to_string(),
+        user_id: "user-7".into(),
+        access_token: "secret-token".into(),
+        ..Account::default()
+    });
+    client
 }
 
 #[test]
@@ -61,7 +88,7 @@ fn server_url_normalization_adds_scheme_and_trailing_slash() {
 fn authorization_header_quotes_every_value() {
     // The server parses this by splitting on commas and `=`, so an unquoted value
     // containing a comma or space breaks the whole header.
-    let header = authorization_header("My Device", "dev-1", Some("user-1"), Some("tok/en+="));
+    let header = jellyfin_authorization("My Device", "dev-1", Some("user-1"), Some("tok/en+="));
     assert!(header.starts_with("MediaBrowser "));
     for expected in [
         "Client=\"Tsukimi\"",
@@ -78,7 +105,7 @@ fn authorization_header_quotes_every_value() {
 #[test]
 fn authorization_header_omits_absent_credentials() {
     // The handshake must not claim a user or token it does not have yet.
-    let header = authorization_header("host", "dev-1", None, None);
+    let header = jellyfin_authorization("host", "dev-1", None, None);
     assert!(!header.contains("UserId"));
     assert!(!header.contains("Token"));
 }
@@ -761,6 +788,572 @@ fn query_pairs_from_slice_preserves_order() {
 fn url_type_is_used_by_the_public_constructors() {
     // `new`/`from_account` both surface `Url`, so callers can inspect the base.
     let url = Url::parse("https://example.com/").unwrap();
-    let client = JellyfinClient::new(url).unwrap();
+    let client = JellyfinClient::new(url, ServerType::Jellyfin).unwrap();
     assert_eq!(client.server().as_str(), "https://example.com/");
+    assert_eq!(client.server_type(), ServerType::Jellyfin);
+}
+
+#[test]
+fn the_constructor_requires_an_explicit_server_type() {
+    // A defaulted parameter would let a login flow silently speak the wrong
+    // protocol; the type has to be stated at every construction site.
+    let url = Url::parse("https://example.com/").unwrap();
+    assert_eq!(
+        JellyfinClient::new(url.clone(), ServerType::Emby)
+            .unwrap()
+            .server_type(),
+        ServerType::Emby
+    );
+    assert_eq!(
+        JellyfinClient::new(url, ServerType::Jellyfin)
+            .unwrap()
+            .server_type(),
+        ServerType::Jellyfin
+    );
+}
+
+#[test]
+fn with_server_type_replaces_the_declared_protocol() {
+    let client = JellyfinClient::new(
+        normalize_server_url("https://example.com").unwrap(),
+        ServerType::Jellyfin,
+    )
+    .unwrap()
+    .with_server_type(ServerType::Emby);
+    assert_eq!(client.server_type(), ServerType::Emby);
+    assert!(client.is_emby());
+    assert!(!client.is_jellyfin());
+}
+
+#[test]
+fn from_account_falls_back_to_the_model_default() {
+    // `Account` carries no server type yet, so `from_account` must fall back to
+    // `ServerType::default()` — exactly the legacy `unwrap_or_default()`. This
+    // test pins the fallback so the day the field is added, the change is
+    // deliberate rather than silent.
+    let account = Account {
+        server_url: "https://jellyfin.example.com/".into(),
+        user_id: "u".into(),
+        access_token: "t".into(),
+        ..Account::default()
+    };
+    let client = JellyfinClient::from_account(&account).unwrap();
+    assert_eq!(client.server_type(), ServerType::default());
+}
+
+// ---------------------------------------------------------------------------
+// Emby divergence.
+//
+// Every assertion below is about the *request that would be built*, pinned
+// against the legacy client's behaviour (`src_legacy/client/jellyfin_client.rs`),
+// never against a live Emby instance. No Emby server was available while this was
+// written, so these tests prove the client speaks the protocol the old code spoke
+// — not that a real Emby accepts it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jellyfin_authorization_is_quoted_and_prefixed_mediabrowser() {
+    let header = jellyfin_authorization("My Device", "dev-1", Some("user-1"), Some("tok/en+="));
+    assert!(header.starts_with("MediaBrowser "));
+    for expected in [
+        "Client=\"Tsukimi\"",
+        "Device=\"My Device\"",
+        "DeviceId=\"dev-1\"",
+        "Version=\"",
+        "UserId=\"user-1\"",
+        "Token=\"tok/en+=\"",
+    ] {
+        assert!(header.contains(expected), "missing {expected} in {header}");
+    }
+}
+
+#[test]
+fn emby_authorization_is_unquoted_and_prefixed_emby() {
+    // Legacy `build_headers` (`:171-179`) formats with no quotes and a bare `Emby`
+    // prefix. An accidentally quoted value would still parse, but the server
+    // compares the dequoted text, so the shape has to be exact.
+    let header = emby_authorization("My Device", "dev-1", Some("user-1"));
+    assert!(header.starts_with("Emby "));
+    assert!(
+        !header.contains('"'),
+        "Emby header must not quote: {header}"
+    );
+    assert!(header.contains("Client=Tsukimi"), "{header}");
+    assert!(header.contains("Device=My Device"), "{header}");
+    assert!(header.contains("DeviceId=dev-1"), "{header}");
+    assert!(header.contains("UserId=user-1"), "{header}");
+    // Unlike Jellyfin, the token is never part of this string.
+    assert!(!header.contains("Token"), "{header}");
+}
+
+#[test]
+fn emby_authorization_omits_the_user_before_sign_in() {
+    // The handshake happens before we know who the user is.
+    let header = emby_authorization("host", "dev-1", None);
+    assert!(!header.contains("UserId"), "{header}");
+}
+
+#[test]
+fn emby_sends_its_token_in_a_separate_header() {
+    let headers = authorization_headers(
+        ServerType::Emby,
+        "host",
+        "dev-1",
+        Some("user-1"),
+        Some("secret-token"),
+    )
+    .unwrap();
+    // `X-Emby-authorization` and `X-Emby-Token` are separate; the latter carries
+    // the credential, and no `Authorization` header is sent at all.
+    assert_eq!(
+        headers.get("X-Emby-Token").unwrap().to_str().unwrap(),
+        "secret-token"
+    );
+    assert!(headers.contains_key("X-Emby-authorization"));
+    assert!(!headers.contains_key(reqwest::header::AUTHORIZATION));
+}
+
+#[test]
+fn emby_sends_no_token_header_before_sign_in() {
+    let headers = authorization_headers(ServerType::Emby, "host", "dev-1", None, None).unwrap();
+    assert!(!headers.contains_key("X-Emby-Token"));
+    assert!(headers.contains_key("X-Emby-authorization"));
+}
+
+#[test]
+fn jellyfin_sends_the_token_inside_the_authorization_header_only() {
+    let headers = authorization_headers(
+        ServerType::Jellyfin,
+        "host",
+        "dev-1",
+        Some("user-1"),
+        Some("secret-token"),
+    )
+    .unwrap();
+    let authorization = headers
+        .get(reqwest::header::AUTHORIZATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        authorization.starts_with("MediaBrowser "),
+        "{authorization}"
+    );
+    assert!(
+        authorization.contains("Token=\"secret-token\""),
+        "{authorization}"
+    );
+    assert!(!headers.contains_key("X-Emby-authorization"));
+    // The tolerance header the legacy client also sent, for reverse proxies.
+    assert_eq!(
+        headers.get("X-Emby-Token").unwrap().to_str().unwrap(),
+        "secret-token"
+    );
+}
+
+#[test]
+fn emby_base_url_gains_the_emby_path_prefix() {
+    // Legacy `build_base_url` (`:193-197`): Emby serves everything under `/emby/`.
+    let client = loyal_client(ServerType::Emby);
+    assert_eq!(
+        client.endpoint("Users/user-7/Items").unwrap().as_str(),
+        "https://emby.example.com/emby/Users/user-7/Items"
+    );
+}
+
+#[test]
+fn jellyfin_base_url_is_used_as_given() {
+    let client = loyal_client(ServerType::Jellyfin);
+    assert_eq!(
+        client.endpoint("Users/user-7/Items").unwrap().as_str(),
+        "https://jellyfin.example.com/Users/user-7/Items"
+    );
+}
+
+#[test]
+fn emby_prefix_is_not_doubled_when_the_user_already_typed_it() {
+    // A user who pastes `http://host/emby/` must not land on `/emby/emby/`.
+    let server = normalize_server_url("https://emby.example.com/emby/").unwrap();
+    let client = JellyfinClient::new(server, ServerType::Emby).unwrap();
+    assert_eq!(
+        client.endpoint("Users/u/Items").unwrap().as_str(),
+        "https://emby.example.com/emby/Users/u/Items"
+    );
+}
+
+#[test]
+fn emby_prefix_composes_with_an_existing_sub_path() {
+    // A reverse proxy that mounts the server under `/media/` still needs `/emby/`
+    // appended after it.
+    let server = normalize_server_url("https://example.com/media").unwrap();
+    let client = JellyfinClient::new(server, ServerType::Emby).unwrap();
+    assert_eq!(
+        client.endpoint("System/Info/Public").unwrap().as_str(),
+        "https://example.com/media/emby/System/Info/Public"
+    );
+}
+
+#[test]
+fn emby_base_url_only_affects_the_emby_client() {
+    // Guard against the prefix leaking into the Jellyfin path, which would 404
+    // every single call.
+    let jellyfin = JellyfinClient::new(
+        normalize_server_url("https://example.com").unwrap(),
+        ServerType::Jellyfin,
+    )
+    .unwrap();
+    assert!(
+        !jellyfin
+            .endpoint("System/Info")
+            .unwrap()
+            .as_str()
+            .contains("emby"),
+        "Jellyfin must not gain the Emby prefix"
+    );
+}
+
+#[test]
+fn emby_uses_lowercase_api_key_in_stream_urls() {
+    // Legacy `get_item_direct_play_url` (`:429-437`) and
+    // `get_song_streaming_uri` (`:1394-1401`).
+    let client = loyal_client(ServerType::Emby);
+    let source = MediaSource {
+        id: "source-1".into(),
+        item_id: Some("item-9".into()),
+        container: Some("mkv".into()),
+        ..MediaSource::default()
+    };
+    let url = client.direct_play_url(&source, None).unwrap();
+    assert!(url.contains("api_key=secret-token"), "{url}");
+    assert!(!url.contains("ApiKey="), "{url}");
+    // And the Emby base path applies to the URL mpv is handed, too.
+    assert!(url.contains("/emby/Videos/item-9/stream.mkv"), "{url}");
+}
+
+#[test]
+fn jellyfin_keeps_the_capitalised_api_key_in_stream_urls() {
+    let client = loyal_client(ServerType::Jellyfin);
+    let source = MediaSource {
+        id: "source-1".into(),
+        item_id: Some("item-9".into()),
+        container: Some("mkv".into()),
+        ..MediaSource::default()
+    };
+    let url = client.direct_play_url(&source, None).unwrap();
+    assert!(url.contains("ApiKey=secret-token"), "{url}");
+    assert!(!url.contains("api_key"), "{url}");
+}
+
+#[test]
+fn emby_uses_lowercase_api_key_in_audio_stream_urls() {
+    let client = loyal_client(ServerType::Emby);
+    let url = client.audio_stream_url("song-1", None).unwrap();
+    assert!(url.contains("api_key=secret-token"), "{url}");
+    assert!(!url.contains("ApiKey="), "{url}");
+    assert!(url.contains("/emby/Audio/song-1/universal"), "{url}");
+}
+
+#[test]
+fn emby_uses_lowercase_api_key_in_image_urls() {
+    let client = loyal_client(ServerType::Emby);
+    let url = client
+        .image_url_with_token(
+            &ImageSource::primary("item-1"),
+            &ImageOptions::default(),
+            None,
+        )
+        .unwrap();
+    assert!(url.contains("api_key=secret-token"), "{url}");
+    assert!(!url.contains("ApiKey="), "{url}");
+}
+
+#[test]
+fn the_api_key_param_name_is_derived_from_the_server_type() {
+    assert_eq!(loyal_client(ServerType::Emby).api_key_param(), "api_key");
+    assert_eq!(loyal_client(ServerType::Jellyfin).api_key_param(), "ApiKey");
+}
+
+#[test]
+fn emby_removes_a_favourite_with_a_post_to_the_delete_sub_path() {
+    // Legacy `unlike` (`:1039-1052`): Emby rejects DELETE here.
+    let client = loyal_client(ServerType::Emby);
+    let (method, path) = client.state_delete_request("Users/user-7/FavoriteItems/item-1");
+    assert_eq!(method, reqwest::Method::POST);
+    assert_eq!(path, "Users/user-7/FavoriteItems/item-1/Delete");
+}
+
+#[test]
+fn jellyfin_removes_a_favourite_with_a_plain_delete() {
+    let client = loyal_client(ServerType::Jellyfin);
+    let (method, path) = client.state_delete_request("Users/user-7/FavoriteItems/item-1");
+    assert_eq!(method, reqwest::Method::DELETE);
+    assert_eq!(path, "Users/user-7/FavoriteItems/item-1");
+}
+
+#[test]
+fn emby_marks_unplayed_with_a_post_to_the_delete_sub_path() {
+    // Legacy `set_as_unplayed` (`:1066-1080`).
+    let client = loyal_client(ServerType::Emby);
+    let (method, path) = client.state_delete_request("Users/user-7/PlayedItems/item-1");
+    assert_eq!(method, reqwest::Method::POST);
+    assert_eq!(path, "Users/user-7/PlayedItems/item-1/Delete");
+}
+
+#[test]
+fn jellyfin_marks_unplayed_with_a_plain_delete() {
+    let client = loyal_client(ServerType::Jellyfin);
+    let (method, path) = client.state_delete_request("Users/user-7/PlayedItems/item-1");
+    assert_eq!(method, reqwest::Method::DELETE);
+    assert_eq!(path, "Users/user-7/PlayedItems/item-1");
+}
+
+#[test]
+fn state_delete_does_not_double_a_trailing_slash() {
+    let client = loyal_client(ServerType::Emby);
+    let (_, path) = client.state_delete_request("Users/u/FavoriteItems/i/");
+    assert_eq!(path, "Users/u/FavoriteItems/i/Delete");
+}
+
+#[test]
+fn authenticated_requests_carry_the_emby_header_and_base_path() {
+    // The one assertion that covers header *and* path together, through the same
+    // `request()` the endpoints use.
+    let client = loyal_client(ServerType::Emby);
+    let builder = client
+        .request(reqwest::Method::GET, "Users/user-7/Items")
+        .unwrap();
+    let request = builder.build().unwrap();
+    assert_eq!(request.method(), reqwest::Method::GET);
+    assert_eq!(
+        request.url().as_str(),
+        "https://emby.example.com/emby/Users/user-7/Items"
+    );
+    assert_eq!(
+        request
+            .headers()
+            .get("X-Emby-Token")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "secret-token"
+    );
+    assert!(request.headers().contains_key("X-Emby-authorization"));
+    assert!(
+        !request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION)
+    );
+}
+
+#[test]
+fn authenticated_requests_carry_the_jellyfin_header_and_bare_path() {
+    let client = loyal_client(ServerType::Jellyfin);
+    let request = client
+        .request(reqwest::Method::GET, "Users/user-7/Items")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.url().as_str(),
+        "https://jellyfin.example.com/Users/user-7/Items"
+    );
+    let authorization = request
+        .headers()
+        .get(reqwest::header::AUTHORIZATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        authorization.starts_with("MediaBrowser "),
+        "{authorization}"
+    );
+    assert!(
+        authorization.contains("Token=\"secret-token\""),
+        "{authorization}"
+    );
+    assert!(!request.headers().contains_key("X-Emby-authorization"));
+}
+
+#[test]
+fn the_handshake_request_is_unauthenticated_on_both_servers() {
+    // `Users/AuthenticateByName` carries no user or token even when the client
+    // holds one; asserting both flavours keeps the Emby branch honest.
+    for (server_type, host) in [
+        (ServerType::Emby, "emby.example.com"),
+        (ServerType::Jellyfin, "jellyfin.example.com"),
+    ] {
+        let client = loyal_client(server_type);
+        let request = client
+            .unauth_request(reqwest::Method::POST, "Users/AuthenticateByName")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert!(request.url().as_str().contains(host), "{}", request.url());
+        assert!(!request.headers().contains_key("X-Emby-Token"));
+        match server_type {
+            ServerType::Emby => {
+                let header = request
+                    .headers()
+                    .get("X-Emby-authorization")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(header.starts_with("Emby "), "{header}");
+                assert!(!header.contains("UserId"), "{header}");
+                assert!(!header.contains("Token"), "{header}");
+            }
+            ServerType::Jellyfin => {
+                let header = request
+                    .headers()
+                    .get(reqwest::header::AUTHORIZATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(header.starts_with("MediaBrowser "), "{header}");
+                assert!(!header.contains("UserId"), "{header}");
+                assert!(!header.contains("Token"), "{header}");
+            }
+        }
+    }
+}
+
+#[test]
+fn emby_handshake_lands_under_the_emby_prefix() {
+    let client = loyal_client(ServerType::Emby);
+    assert_eq!(
+        client
+            .endpoint("Users/AuthenticateByName")
+            .unwrap()
+            .as_str(),
+        "https://emby.example.com/emby/Users/AuthenticateByName"
+    );
+}
+
+#[test]
+fn the_public_info_probe_lands_under_the_emby_prefix() {
+    // The probe uses the same base path, so a wrong prefix here presents as
+    // "server not found" on the login screen.
+    let client = loyal_client(ServerType::Emby);
+    assert_eq!(
+        client.endpoint("System/Info/Public").unwrap().as_str(),
+        "https://emby.example.com/emby/System/Info/Public"
+    );
+}
+
+#[test]
+fn unsupported_reports_the_feature_and_the_server() {
+    // The message is what a UI shows next to a disabled control, so it has to name
+    // both halves rather than say "not supported".
+    let client = loyal_client(ServerType::Emby);
+    let error: crate::error::Error = client
+        .unsupported::<()>("Skippable media segments")
+        .unwrap_err();
+    let printed = error.to_string();
+    assert!(printed.contains("Skippable media segments"), "{printed}");
+    assert!(printed.contains("Emby"), "{printed}");
+    assert!(!printed.contains("Jellyfin"), "{printed}");
+}
+
+#[test]
+fn unsupported_distinguishes_the_two_server_labels() {
+    let emby: crate::error::Error = loyal_client(ServerType::Emby)
+        .unsupported::<()>("a thing")
+        .unwrap_err();
+    let jellyfin: crate::error::Error = loyal_client(ServerType::Jellyfin)
+        .unsupported::<()>("a thing")
+        .unwrap_err();
+    assert!(emby.to_string().contains("Emby"), "{emby}");
+    assert!(jellyfin.to_string().contains("Jellyfin"), "{jellyfin}");
+    assert_ne!(emby.to_string(), jellyfin.to_string());
+}
+
+#[tokio::test]
+async fn next_up_is_refused_on_emby() {
+    // Legacy `get_next_up` (`:543-545`) and `get_next_up_merged` (`:568-570`)
+    // bail rather than return an empty shelf.
+    let client = loyal_client(ServerType::Emby);
+    let error = client
+        .next_up(10, &JellyfinClient::next_up_date_cutoff())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::Error::Unsupported {
+            server_type: ServerType::Emby,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("does not support"), "{error}");
+}
+
+#[tokio::test]
+async fn next_up_merged_is_refused_on_emby_before_any_request() {
+    let client = loyal_client(ServerType::Emby);
+    let error = client
+        .next_up_merged(10, &JellyfinClient::next_up_date_cutoff())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::Error::Unsupported {
+            server_type: ServerType::Emby,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn skippable_segments_are_refused_on_emby() {
+    // Legacy `get_skippable_segments` (`:821-823`).
+    let client = loyal_client(ServerType::Emby);
+    let error = client.skippable_segments("item-1").await.unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::Error::Unsupported {
+            server_type: ServerType::Emby,
+            ..
+        }
+    ));
+    assert!(
+        error.to_string().contains("skippable media segments"),
+        "{error}"
+    );
+}
+
+#[test]
+fn emby_queries_list_item_ids_for_the_included_in_section() {
+    // Legacy `get_included` (`:1269-1273`): *Emby* gets a real query; Jellyfin is
+    // the side that returns an empty list.
+    let client = loyal_client(ServerType::Emby);
+    let path = format!("Users/{}/Items", client.user_id());
+    let query = QueryPairs::new()
+        .push("ListItemIds", "item-1")
+        .push("IncludeItemTypes", "Playlist,BoxSet");
+    let request = client
+        .request(reqwest::Method::GET, &path)
+        .unwrap()
+        .query(&query.pairs())
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.url().as_str(),
+        "https://emby.example.com/emby/Users/user-7/Items?ListItemIds=item-1&IncludeItemTypes=Playlist%2CBoxSet"
+    );
+}
+
+#[tokio::test]
+async fn included_in_is_empty_on_jellyfin_without_a_request() {
+    // Jellyfin has no `ListItemIds` filter; the port returned `Vec::new()` and an
+    // empty result, not an error, is what the UI expects.
+    let client = loyal_client(ServerType::Jellyfin);
+    assert!(client.included_in("item-1").await.unwrap().is_empty());
+}
+
+#[test]
+fn debug_identifies_the_protocol() {
+    let printed = format!("{:?}", loyal_client(ServerType::Emby));
+    assert!(printed.contains("server_type: Emby"), "{printed}");
+    // Still no token.
+    assert!(!printed.contains("secret-token"), "{printed}");
 }

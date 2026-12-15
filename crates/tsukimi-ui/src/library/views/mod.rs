@@ -20,6 +20,7 @@ use super::{
     nav::Nav,
     router::Route,
 };
+use tsukimi_platform::i18n::t;
 
 pub mod accounts;
 pub mod detail;
@@ -46,7 +47,7 @@ pub fn route_view<T: 'static>(route: Route, nav: &Nav, cx: &mut Context<T>) -> A
                 grid::LibraryView::new(
                     nav.clone(),
                     String::new(),
-                    "Favourites".into(),
+                    t("Favourites"),
                     None,
                     grid::ListKind::Favourites,
                 )

@@ -164,9 +164,7 @@ impl JellyfinClient {
 
 /// Endpoints the legacy client implemented but that no view reached.
 ///
-/// Kept because they are part of the server API the app models, and because the
-/// `included`/`ListItemIds` gap below is the one place the port is deliberately
-/// narrower than the old code.
+/// Kept because they are part of the server API the app models.
 impl JellyfinClient {
     /// `GET Videos/{id}/AdditionalParts` — trailers, featurettes.
     pub async fn additional_parts(
@@ -179,12 +177,33 @@ impl JellyfinClient {
 
     /// The playlists and box sets an item belongs to.
     ///
-    /// Jellyfin has no `ListItemIds` filter on `Users/{id}/Items`, so the old
-    /// client returned an empty list and left a TODO. This keeps that shape: the
-    /// UI hides the section when the list is empty, and an error here would force
-    /// every caller to special-case a capability the server simply lacks.
-    pub fn included_in(&self, _item_id: &str) -> Vec<crate::models::MediaItem> {
-        Vec::new()
+    /// The two servers differ here, in the opposite direction to most of this
+    /// migration: **Emby** supports filtering by `ListItemIds` and answers;
+    /// Jellyfin has no such filter on `Users/{id}/Items`, so the old client
+    /// returned an empty list and left a TODO.
+    ///
+    /// Jellyfin's empty list is not an error because the UI hides the section when
+    /// the list is empty, and a capability the server simply lacks should not
+    /// force every caller to special-case it. Emby gets a real answer, because it
+    /// can give one.
+    pub async fn included_in(&self, item_id: &str) -> Result<Vec<crate::models::MediaItem>> {
+        if self.is_jellyfin() {
+            return Ok(Vec::new());
+        }
+        let path = format!("Users/{}/Items", self.user_id());
+        let query = QueryPairs::new()
+            .push(
+                "Fields",
+                "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,CommunityRating",
+            )
+            .push("Limit", "12")
+            .push("ListItemIds", item_id)
+            .push("Recursive", "true")
+            .push("IncludeItemTypes", "Playlist,BoxSet")
+            .push("SortBy", "SortName");
+        let list: crate::models::List<crate::models::MediaItem> =
+            self.get_params(&path, &query).await?;
+        Ok(list.items)
     }
 }
 

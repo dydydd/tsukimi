@@ -9,6 +9,8 @@
 //! * [`http`] — the reqwest-backed `HttpClient` GPUI needs for remote images.
 //! * [`library`] — the library shell, sidebar and screens.
 //! * [`media`] — the player, its transport state and the danmaku overlay.
+//! * [`mpris_host`] — the MPRIS bridge: publishes playback to the desktop and
+//!   forwards its controls back to the player.
 //!
 //! The feature modules are separate so each can be built and reviewed on its
 //! own; the window owns only the slots they render into.
@@ -17,6 +19,7 @@ pub mod app;
 pub mod http;
 pub mod library;
 pub mod media;
+pub mod mpris_host;
 pub mod theme;
 pub mod window;
 

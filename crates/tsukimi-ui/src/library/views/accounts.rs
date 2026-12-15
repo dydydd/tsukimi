@@ -25,6 +25,7 @@ use tsukimi_core::{
     models::{
         Account,
         PublicServerInfo,
+        ServerType,
     },
 };
 
@@ -41,6 +42,10 @@ use super::super::{
     widgets,
 };
 use crate::theme::Theme;
+use tsukimi_platform::i18n::{
+    t,
+    t_fmt,
+};
 
 /// The server list: the landing screen when nothing is signed in.
 pub struct ServersView {
@@ -112,7 +117,7 @@ impl ServersView {
             )
             .child(widgets::primary_button(
                 "account-use",
-                if active { "Connected" } else { "Connect" },
+                if active { t("Connected") } else { t("Connect") },
                 theme,
                 cx.listener(move |view, _, _, cx| {
                     view.session.use_account(&selected);
@@ -124,7 +129,7 @@ impl ServersView {
             ))
             .child(widgets::ghost_button(
                 "account-forget",
-                "Remove",
+                t("Remove"),
                 theme,
                 cx.listener(move |view, _, _, cx| {
                     view.session.forget_account(&removed);
@@ -147,17 +152,17 @@ impl Render for ServersView {
             .size_full()
             .p_4()
             .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child("Servers"))
+            .child(div().text_2xl().text_color(theme.text).child(t("Servers")))
             .child(
                 div()
                     .text_sm()
                     .text_color(theme.text_muted)
-                    .child("Pick a server to connect to, or add a new one."),
+                    .child(t("Pick a server to connect to, or add a new one.")),
             );
 
         if accounts.is_empty() {
             container = container.child(widgets::empty_block(
-                "No servers yet. Add one to sign in.",
+                &t("No servers yet. Add one to sign in."),
                 theme,
             ));
         } else {
@@ -174,7 +179,7 @@ impl Render for ServersView {
                 .gap_2()
                 .child(widgets::primary_button(
                     "add-server",
-                    "Add server",
+                    t("Add server"),
                     theme,
                     move |_, _, cx| nav.go(super::super::router::Route::AddServer, cx),
                 )),
@@ -204,9 +209,10 @@ impl AddServerView {
     pub fn new(nav: Nav, cx: &mut Context<Self>) -> Self {
         let session = nav.session().clone();
         let theme = *Theme::current(cx);
+        // The URL hint is an address, not prose: it stays as written.
         let url = cx.new(|cx| TextInput::new(theme, "https://jellyfin.example.com", cx));
-        let username = cx.new(|cx| TextInput::new(theme, "Username", cx));
-        let password = cx.new(|cx| TextInput::new(theme, "Password", cx));
+        let username = cx.new(|cx| TextInput::new(theme, t("Username"), cx));
+        let password = cx.new(|cx| TextInput::new(theme, t("Password"), cx));
 
         // Submitting the URL field probes it; submitting the password signs in.
         // Both live here rather than in the render tree so the key bindings work
@@ -247,7 +253,7 @@ impl AddServerView {
 
         cx.spawn(async move |this, cx| {
             let result = super::super::data::request(async move {
-                JellyfinClient::public_server_info_at(url).await
+                JellyfinClient::public_server_info_at(url, ServerType::Jellyfin).await
             })
             .await;
 
@@ -277,7 +283,7 @@ impl AddServerView {
         let password = self.password.read(cx).text();
 
         if username.trim().is_empty() {
-            self.login = Load::Failed("Enter a username.".into());
+            self.login = Load::Failed(t("Enter a username."));
             cx.notify();
             return;
         }
@@ -300,7 +306,7 @@ impl AddServerView {
 
         cx.spawn(async move |this, cx| {
             let result = super::super::data::request(async move {
-                let mut client = JellyfinClient::new(url)?;
+                let mut client = JellyfinClient::new(url, ServerType::Jellyfin)?;
                 let response = client.authenticate(&username, &password).await?;
                 Ok((client, response))
             })
@@ -336,7 +342,7 @@ impl Render for AddServerView {
         let theme = *Theme::current(cx);
 
         let server_status: gpui::AnyElement = match &self.server {
-            Load::Idle => widgets::empty_block("Enter the URL of your Jellyfin server.", theme),
+            Load::Idle => widgets::empty_block(&t("Enter the URL of your Jellyfin server."), theme),
             Load::Loading => widgets::spinner(theme),
             Load::Failed(message) => widgets::error_block(message, theme),
             Load::Ready(info) => div()
@@ -353,7 +359,7 @@ impl Render for AddServerView {
                     div()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child(format!("Jellyfin {}", info.version)),
+                        .child(t_fmt("Jellyfin {version}", &[("version", &info.version)])),
                 )
                 .into_any_element(),
         };
@@ -363,10 +369,14 @@ impl Render for AddServerView {
             .flex_col()
             .gap_2()
             .w(px(420.0))
-            .child(text_input::labelled("Server URL", self.url.clone(), theme))
+            .child(text_input::labelled(
+                t("Server URL"),
+                self.url.clone(),
+                theme,
+            ))
             .child(widgets::primary_button(
                 "probe-server",
-                "Continue",
+                t("Continue"),
                 theme,
                 cx.listener(|view, _, _, cx| {
                     let text = view.url.read(cx).text();
@@ -379,21 +389,21 @@ impl Render for AddServerView {
             form = form
                 .child(widgets::divider(theme))
                 .child(text_input::labelled(
-                    "Username",
+                    t("Username"),
                     self.username.clone(),
                     theme,
                 ))
                 .child(text_input::labelled(
-                    "Password",
+                    t("Password"),
                     self.password.clone(),
                     theme,
                 ))
                 .child(widgets::primary_button(
                     "sign-in",
                     if self.login.is_loading() {
-                        "Signing in…"
+                        t("Signing in…")
                     } else {
-                        "Sign in"
+                        t("Sign in")
                     },
                     theme,
                     cx.listener(|view, _, _, cx| view.sign_in(cx)),
@@ -405,7 +415,7 @@ impl Render for AddServerView {
             Load::Loading => form = form.child(widgets::spinner(theme)),
             Load::Failed(message) => form = form.child(widgets::error_block(message, theme)),
             Load::Ready(()) => {
-                form = form.child(widgets::empty_block("Signed in.", theme));
+                form = form.child(widgets::empty_block(&t("Signed in."), theme));
             }
         }
 
@@ -417,7 +427,12 @@ impl Render for AddServerView {
             .size_full()
             .p_4()
             .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child("Add server"))
+            .child(
+                div()
+                    .text_2xl()
+                    .text_color(theme.text)
+                    .child(t("Add server")),
+            )
             .child(form)
     }
 }
@@ -437,8 +452,8 @@ impl AccountSettingsView {
     pub fn new(nav: Nav, cx: &mut Context<Self>) -> Self {
         let session = nav.session().clone();
         let theme = *Theme::current(cx);
-        let password_current = cx.new(|cx| TextInput::new(theme, "Current password", cx));
-        let password_new = cx.new(|cx| TextInput::new(theme, "New password", cx));
+        let password_current = cx.new(|cx| TextInput::new(theme, t("Current password"), cx));
+        let password_new = cx.new(|cx| TextInput::new(theme, t("New password"), cx));
         let mut view = Self {
             nav,
             session,
@@ -478,7 +493,7 @@ impl AccountSettingsView {
         let current = self.password_current.read(cx).text();
         let new = self.password_new.read(cx).text();
         if new.is_empty() {
-            self.password_state = Load::Failed("The new password cannot be empty.".into());
+            self.password_state = Load::Failed(t("The new password cannot be empty."));
             cx.notify();
             return;
         }
@@ -522,7 +537,7 @@ impl Render for AccountSettingsView {
                 .flex_col()
                 .size_full()
                 .p_4()
-                .child(widgets::empty_block("Not signed in.", theme))
+                .child(widgets::empty_block(&t("Not signed in."), theme))
                 .into_any_element();
         }
 
@@ -534,10 +549,14 @@ impl Render for AccountSettingsView {
             .size_full()
             .p_4()
             .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child("Account"))
-            .child(widgets::meta_line("User", self.session.user_name(), theme))
+            .child(div().text_2xl().text_color(theme.text).child(t("Account")))
             .child(widgets::meta_line(
-                "Server",
+                &t("User"),
+                self.session.user_name(),
+                theme,
+            ))
+            .child(widgets::meta_line(
+                &t("Server"),
                 self.session.server_name(),
                 theme,
             ));
@@ -549,15 +568,19 @@ impl Render for AccountSettingsView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(widgets::meta_line("Version", info.version.clone(), theme))
                 .child(widgets::meta_line(
-                    "Local address",
+                    &t("Version"),
+                    info.version.clone(),
+                    theme,
+                ))
+                .child(widgets::meta_line(
+                    &t("Local address"),
                     info.local_address.clone(),
                     theme,
                 ))
                 .when(!info.wan_address.is_empty(), |this| {
                     this.child(widgets::meta_line(
-                        "Remote address",
+                        &t("Remote address"),
                         info.wan_address.clone(),
                         theme,
                     ))
@@ -573,7 +596,7 @@ impl Render for AccountSettingsView {
                 div()
                     .text_base()
                     .text_color(theme.text)
-                    .child("Change password"),
+                    .child(t("Change password")),
             )
             .child(
                 div()
@@ -582,18 +605,18 @@ impl Render for AccountSettingsView {
                     .flex_col()
                     .gap_2()
                     .child(text_input::labelled(
-                        "Current password",
+                        t("Current password"),
                         self.password_current.clone(),
                         theme,
                     ))
                     .child(text_input::labelled(
-                        "New password",
+                        t("New password"),
                         self.password_new.clone(),
                         theme,
                     ))
                     .child(widgets::primary_button(
                         "change-password",
-                        "Change password",
+                        t("Change password"),
                         theme,
                         cx.listener(|view, _, _, cx| view.change_password(cx)),
                     )),
@@ -603,12 +626,12 @@ impl Render for AccountSettingsView {
                 |this, message: String| this.child(widgets::error_block(&message, theme)),
             )
             .when(matches!(self.password_state, Load::Ready(())), |this| {
-                this.child(widgets::empty_block("Password changed.", theme))
+                this.child(widgets::empty_block(&t("Password changed."), theme))
             })
             .child(widgets::divider(theme))
             .child(widgets::ghost_button(
                 "sign-out",
-                "Sign out",
+                t("Sign out"),
                 theme,
                 cx.listener(|view, _, _, cx| view.sign_out(cx)),
             ))
