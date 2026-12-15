@@ -5,3 +5,8 @@
 /secret/key
 /scripts
 /crates/lycoric
+/.cargo-home
+/.probe*
+/.gpui-rt
+/.scratch*
+/.models-check

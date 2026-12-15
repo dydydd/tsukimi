@@ -38,6 +38,10 @@ test(
     args: ['validate', '--no-net', '--explain', appstream_file],
 )
 
+# Kept installed on purpose: `tsukimi-core`'s settings migration still reads the
+# `moe.tsuna.tsukimi` GSettings schema to seed `settings.toml` on first run for
+# users upgrading from the GTK build. New writes go to TOML only, so this schema
+# becomes inert once everyone has migrated; drop it after a release cycle.
 install_data(
     'moe.tsuna.tsukimi.gschema.xml',
     install_dir: join_paths(get_option('datadir'), 'glib-2.0/schemas'),

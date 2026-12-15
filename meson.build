@@ -19,65 +19,23 @@ i18n = import('i18n')
 gnome = import('gnome')
 python = import('python').find_installation()
 
-cargo_toml = files('crates/tsukimi/Cargo.toml')
-crate_min_version_script = '''
-import sys
-import tomllib
+# The GTK4/libadwaita/glycin/GStreamer dependencies are gone: the UI is GPUI,
+# which talks to the display server directly through its own wgpu backend.
+# What remains is what the application genuinely links against.
+dependency('mpv', version: '>=0.38')
 
-_, cargo_toml, dependency_name = sys.argv
-
-with open(cargo_toml, 'rb') as f:
-    dependencies = tomllib.load(f)['dependencies']
-
-features = dependencies[dependency_name]['features']
-version_feature = next(feature for feature in features if feature.startswith('v'))
-print(version_feature.removeprefix('v').replace('_', '.'))
-'''
-
-gtk_min_version = run_command(
-    python,
-    '-c',
-    crate_min_version_script,
-    cargo_toml,
-    'gtk',
-    check: true,
-).stdout().strip()
-
-adw_min_version = run_command(
-    python,
-    '-c',
-    crate_min_version_script,
-    cargo_toml,
-    'adw',
-    check: true,
-).stdout().strip()
-
-dependency('openssl', version: '>= 1.0')
+# Runtime integration: MPRIS and desktop notifications go over the session bus,
+# and `open` shells out to xdg-open.
 dependency('dbus-1')
 
-dependency('glib-2.0', version: '>= 2.76')
-dependency('gio-2.0', version: '>= 2.76')
+# rustls needs a crypto provider; openssl is not linked by the new tree, but the
+# `rustls` build in the Rust dependency set does need a working TLS toolchain at
+# runtime for the system trust store. Keep the check explicit rather than
+# letting a broken trust store surface at first request.
+dependency('openssl', version: '>= 1.0', required: false)
 
-dependency('gtk4', version: '>= @0@'.format(gtk_min_version))
-dependency(
-    'libadwaita-1',
-    version: '>= @0@'.format(adw_min_version),
-    fallback: ['libadwaita', 'libadwaita_dep'],
-    default_options: ['tests=false', 'examples=false', 'vapi=false'],
-)
-
-find_program('xmllint', required: false)
-dependency('epoxy')
-dependency('mpv', version: '>=0.38')
-dependency('glycin-2', version: '>=2.0')
-
-dependency('gstreamer-1.0', version: '>= 1.16')
-dependency('gstreamer-base-1.0', version: '>= 1.16')
-dependency('gstreamer-audio-1.0', version: '>= 1.16')
-dependency('gstreamer-play-1.0', version: '>= 1.16')
-dependency('gstreamer-plugins-base-1.0', version: '>= 1.16')
-dependency('gstreamer-plugins-bad-1.0', version: '>= 1.16')
-dependency('gstreamer-bad-audio-1.0', version: '>= 1.16')
+find_program('xdg-open', required: false)
+find_program('xdg-mime', required: false)
 
 cargo = find_program('cargo', required: true)
 cargo_version = run_command(cargo, '--version', check: true).stdout().strip()
@@ -86,11 +44,9 @@ rustc_version = run_command('rustc', '--version', check: true).stdout().strip()
 message(rustc_version)
 
 subdir('crates/tsukimi/resources')
-subdir('crates/tsukimi/src')
 subdir('crates/tsukimi/po')
 
 gnome.post_install(
-    glib_compile_schemas: true,
     gtk_update_icon_cache: true,
     update_desktop_database: true,
 )

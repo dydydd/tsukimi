@@ -1,0 +1,22 @@
+[package]
+name = "tsukimi-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+tsukimi-core.workspace = true
+
+anyhow.workspace = true
+tracing.workspace = true
+mpris-server.workspace = true
+open.workspace = true
+notify-rust.workspace = true
+zbus.workspace = true
+gettext-rs = { workspace = true, features = ["gettext-system"] }
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server.workspace = true

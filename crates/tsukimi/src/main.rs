@@ -1,3 +1,3 @@
-fn main() -> gtk::glib::ExitCode {
-    tsukimi::run()
+fn main() {
+    tsukimi_ui::run();
 }

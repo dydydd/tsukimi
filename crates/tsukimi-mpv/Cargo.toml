@@ -1,0 +1,17 @@
+[package]
+name = "tsukimi-mpv"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+libmpv2.workspace = true
+libmpv2-sys.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+image.workspace = true
+parking_lot = "0.12"
+flume.workspace = true
