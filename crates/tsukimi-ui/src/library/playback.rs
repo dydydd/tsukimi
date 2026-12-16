@@ -42,6 +42,27 @@ fn handler_slot() -> &'static Mutex<Option<Handler>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// Serialises everything that installs or replaces the process-wide handler.
+///
+/// The handler is a single global slot, so two tests that each install one will
+/// race: whichever runs second wins, and the loser's [`play`] call posts into the
+/// other test's channel. That produced a test that failed on correct code and
+/// passed when the suite happened to run it first.
+///
+/// Exposed here rather than redefined in each test module so there is exactly one
+/// lock guarding the one global. Any test that calls [`set_handler`] must hold
+/// this for its whole body.
+#[cfg(test)]
+pub(crate) fn install_guard() -> std::sync::MutexGuard<'static, ()> {
+    static INSTALL: OnceLock<Mutex<()>> = OnceLock::new();
+    INSTALL
+        .get_or_init(|| Mutex::new(()))
+        // A poisoned lock only means another test panicked while holding it; the
+        // token still provides the mutual exclusion this needs.
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Installs `ui-media`'s player if it has registered one.
 ///
 /// The player lives in a sibling module that this crate compiles unconditionally,
@@ -144,6 +165,9 @@ mod tests {
 
     #[test]
     fn installing_a_handler_routes_requests() {
+        // The handler slot is process-global; take the shared guard so this test
+        // cannot swap the handler out from under a concurrent player test.
+        let _guard = install_guard();
         static CALLED: AtomicBool = AtomicBool::new(false);
         set_handler(|_| CALLED.store(true, Ordering::SeqCst));
 

@@ -35,6 +35,6 @@ pub use window::{
     PlayPause,
     PreviousTrack,
     RootView,
+    ToggleNav,
     TogglePlayer,
-    ToggleSidebar,
 };

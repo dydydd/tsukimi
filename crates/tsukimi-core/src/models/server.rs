@@ -26,4 +26,15 @@ pub struct PublicServerInfo {
     pub server_name: String,
     #[serde(rename = "Version", default)]
     pub version: String,
+    /// `"Jellyfin Server"`, `"Emby Server"`, or whatever a fork calls itself.
+    ///
+    /// Worth carrying because the login screen otherwise has to guess the
+    /// protocol from the user's own selection, and a wrong guess produces a
+    /// confusing failure. A fork or a proxy will report something unexpected,
+    /// so treat this as a display string and never parse it to decide behaviour.
+    #[serde(rename = "ProductName", default)]
+    pub product_name: String,
+    /// The server's own id, stable for the life of an install.
+    #[serde(rename = "Id", default)]
+    pub id: String,
 }

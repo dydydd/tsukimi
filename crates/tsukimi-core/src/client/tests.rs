@@ -547,6 +547,7 @@ fn from_account_resumes_without_a_round_trip() {
         user_id: "user-7".into(),
         username: "li".into(),
         access_token: "tok".into(),
+        server_type: Some(ServerType::Jellyfin),
     };
     let client = JellyfinClient::from_account(&account).unwrap();
     assert!(client.is_authenticated());
@@ -826,19 +827,48 @@ fn with_server_type_replaces_the_declared_protocol() {
 }
 
 #[test]
-fn from_account_falls_back_to_the_model_default() {
-    // `Account` carries no server type yet, so `from_account` must fall back to
-    // `ServerType::default()` — exactly the legacy `unwrap_or_default()`. This
-    // test pins the fallback so the day the field is added, the change is
-    // deliberate rather than silent.
+fn from_account_defaults_to_jellyfin_when_the_field_is_absent() {
+    // An account blob written before `server_type` existed has no field at all.
+    // It must resume as Jellyfin, which is what those accounts were — NOT
+    // `ServerType::default()`, which is Emby and would put every existing
+    // account on a protocol its server does not speak.
     let account = Account {
         server_url: "https://jellyfin.example.com/".into(),
         user_id: "u".into(),
         access_token: "t".into(),
+        server_type: None,
         ..Account::default()
     };
     let client = JellyfinClient::from_account(&account).unwrap();
-    assert_eq!(client.server_type(), ServerType::default());
+    assert_eq!(client.server_type(), ServerType::Jellyfin);
+    assert_ne!(client.server_type(), ServerType::default());
+}
+
+#[test]
+fn the_persisted_server_type_survives_a_reconnect() {
+    // The path a returning user actually takes: `session()` writes the account,
+    // and `from_account()` reads it back. Asserting on an `Account` literal
+    // alone would not catch a revert of `from_account`'s fallback, which is the
+    // half that broke originally.
+    for server_type in [ServerType::Emby, ServerType::Jellyfin] {
+        let source = match server_type {
+            ServerType::Emby => emby_client(),
+            ServerType::Jellyfin => client(),
+        };
+        let account = source.account("li", "Home");
+        assert_eq!(
+            account.server_type,
+            Some(server_type),
+            "a live session must persist the concrete protocol, not None"
+        );
+
+        let reconnected = JellyfinClient::from_account(&account).unwrap();
+        assert_eq!(
+            reconnected.server_type(),
+            server_type,
+            "a reconnect must land on the protocol the account was saved with"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

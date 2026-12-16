@@ -26,6 +26,14 @@ use tsukimi_platform::i18n::{
     t_fmt,
 };
 
+/// How long to wait before retrying a failed library listing in the sidebar.
+///
+/// A retry must not be immediate: the sidebar retries from its own render, so an
+/// immediate re-arm turns one failure into one request per frame. Long enough
+/// that a dead server costs almost nothing, short enough that a laptop coming
+/// back from suspend recovers on its own.
+pub const LIBRARY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A remote request's progress, as a screen needs to render it.
 ///
 /// `Failed` keeps the message rather than the error: the value is stored in view
@@ -308,7 +316,7 @@ impl Session {
         let Some(settings) = &self.inner.settings else {
             return;
         };
-        let encoded = match serde_json::to_string(&self.accounts()) {
+        let encoded = match accounts_to_settings(&self.accounts()) {
             Ok(encoded) => encoded,
             Err(error) => {
                 tracing::warn!("could not encode the account list: {error}");
@@ -324,6 +332,16 @@ impl Session {
             }
         });
     }
+}
+
+/// Encodes the account list into the settings' raw-JSON blob.
+///
+/// The exact inverse of [`accounts_from_settings`], and named as such so the two
+/// can be tested as a pair. Nothing else may write `account.accounts`: a
+/// malformed write logs nothing the user can see and logs them out on the next
+/// launch.
+fn accounts_to_settings(accounts: &[Account]) -> serde_json::Result<String> {
+    serde_json::to_string(accounts)
 }
 
 /// Decodes the settings' account blob, tolerating any shape it cannot read.
@@ -369,18 +387,84 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tsukimi_core::models::ServerType;
 
-    #[test]
-    fn account_blob_round_trips() {
-        let account = Account {
+    /// A Jellyfin account that has been saved by this build.
+    fn jellyfin_account() -> Account {
+        Account {
             server_url: "http://localhost:8096/".into(),
             server_name: "home".into(),
             user_id: "u1".into(),
             username: "li".into(),
             access_token: "token".into(),
-        };
-        let encoded = serde_json::to_string(&vec![account.clone()]).unwrap();
+            server_type: Some(ServerType::Jellyfin),
+        }
+    }
+
+    /// The case most likely to be lost: an Emby account is the one whose
+    /// protocol differs from the fallback, so if the field does not survive the
+    /// blob it reconnects as the wrong protocol.
+    fn emby_account() -> Account {
+        Account {
+            server_url: "http://emby.local:8096/".into(),
+            server_name: "Emby".into(),
+            user_id: "u2".into(),
+            username: "li".into(),
+            access_token: "token2".into(),
+            server_type: Some(ServerType::Emby),
+        }
+    }
+
+    #[test]
+    fn account_blob_round_trips() {
+        let account = jellyfin_account();
+        let encoded = accounts_to_settings(&[account.clone()]).unwrap();
         assert_eq!(accounts_from_settings(&encoded), vec![account]);
+    }
+
+    /// The whole persistence path, not just `serde_json`: `persist_accounts`
+    /// encodes with `accounts_to_settings` and `Session::new` decodes with
+    /// `accounts_from_settings`. A shape mismatch between the two is invisible
+    /// — `accounts_from_settings` drops what it cannot read — so the user is
+    /// simply logged out on every restart with no error anywhere.
+    #[test]
+    fn every_server_type_survives_the_persistence_path() {
+        let written = vec![jellyfin_account(), emby_account()];
+        let blob = accounts_to_settings(&written).unwrap();
+        let read_back = accounts_from_settings(&blob);
+
+        assert_eq!(read_back, written, "both accounts must survive the blob");
+        // Spelled out per account: this is the assertion that would fail if the
+        // field were dropped, defaulted, or reordered into `None`.
+        assert_eq!(read_back[0].server_type(), ServerType::Jellyfin);
+        assert_eq!(read_back[1].server_type(), ServerType::Emby);
+        // Emby is the case a bare `#[serde(default)]` would silently rewrite,
+        // because `ServerType::default()` is Emby: the assertion above would
+        // still pass while the value was fabricated rather than stored.
+        assert_eq!(read_back[1].server_type, Some(ServerType::Emby));
+    }
+
+    /// An account written before the field existed decodes as Jellyfin, which is
+    /// what it was. It must not be dropped, and must not become Emby.
+    #[test]
+    fn a_pre_server_type_blob_reconnects_as_jellyfin() {
+        let legacy = r#"[{"server_url":"http://localhost:8096/","server_name":"home",
+            "user_id":"u1","username":"li","access_token":"token"}]"#;
+        let accounts = accounts_from_settings(legacy);
+        assert_eq!(accounts.len(), 1, "a readable account must not be dropped");
+        assert_eq!(accounts[0].server_type, None);
+        assert_eq!(accounts[0].server_type(), ServerType::Jellyfin);
+    }
+
+    /// `Session::use_account` hands the account straight to
+    /// `JellyfinClient::from_account`, so the field must be present on the value
+    /// it is given. Reusing the same value the blob produced is what proves the
+    /// reconnect path cannot silently downgrade the protocol.
+    #[test]
+    fn a_reconnected_account_still_carries_its_protocol() {
+        let blob = accounts_to_settings(&[emby_account()]).unwrap();
+        let account = accounts_from_settings(&blob).remove(0);
+        assert_eq!(account.server_type(), ServerType::Emby);
     }
 
     #[test]

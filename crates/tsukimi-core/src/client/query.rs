@@ -31,15 +31,24 @@ pub const IMAGE_TYPES: &str = "Primary,Backdrop,Thumb,Banner";
 
 /// The `Fields` expansion for list rows: enough to render progress bars, year
 /// badges and rating chips without a follow-up request per row.
-pub const LIST_FIELDS: &str = "Overview,BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,Status,EndDate,CommunityRating";
+///
+/// `MediaSources` is included even though a grid does not render it: the server
+/// only returns media sources when they are asked for, and without them the
+/// detail screen cannot offer a play button and `playback::negotiate` has
+/// nothing to fall back to when `PlaybackInfo` fails. Leaving it out of the list
+/// expansion made every item unplayable, which is a silent failure the grid
+/// never shows.
+pub const LIST_FIELDS: &str = "Overview,BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,Status,EndDate,CommunityRating,MediaSources";
 
 /// The thinner expansion used by resume/next-up rows.
 pub const RESUME_FIELDS: &str =
     "Overview,BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,CommunityRating";
 
 /// Fields for a detail page: adds sync state and dates.
-pub const DETAIL_FIELDS: &str =
-    "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,Status,EndDate,CommunityRating";
+///
+/// `MediaSources` is required here: the detail screen negotiates playback from
+/// these, and the server omits them unless requested.
+pub const DETAIL_FIELDS: &str = "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,Status,EndDate,CommunityRating,MediaSources";
 
 /// One row of the "filters" panel, flattened into query parameters.
 ///

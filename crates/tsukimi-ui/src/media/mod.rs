@@ -9,6 +9,10 @@
 //! * [`danmaku`] — the lane/collision/timing algorithm from `danmakw`, without GTK.
 //! * [`danmaku_overlay`] — drawing that algorithm with GPUI text shaping.
 //! * [`player`] — the control surface over the video.
+//! * [`danmaku_search`] — matching a comment set to the current episode.
+//! * [`options`] — `VideoSettings`/`SubtitleSettings` to mpv options and properties.
+//! * [`service`] — the process-wide playback service that answers the library's
+//!   `PlayRequest` handoff and owns the mpv cores.
 //! * [`now_playing`] — audio-only playback.
 //! * [`danmaku_search`] — matching a comment set to the current episode.
 //!
@@ -23,7 +27,9 @@ pub mod danmaku;
 pub mod danmaku_overlay;
 pub mod danmaku_search;
 pub mod now_playing;
+pub mod options;
 pub mod player;
+pub mod service;
 pub mod transport;
 pub mod video_surface;
 
@@ -42,7 +48,17 @@ pub use danmaku_search::{
     MatchCandidate,
 };
 pub use now_playing::NowPlaying;
+pub use options::{
+    PlayerOptions,
+    Setting,
+    danmaku_style,
+};
 pub use player::PlayerView;
+pub use service::{
+    PlaybackService,
+    PlaybackTransport,
+    attach_root,
+};
 pub use transport::{
     PlayerState,
     Track,

@@ -5,10 +5,15 @@
 //!
 //! The GTK build put the shell in `widgets/window.rs` and let each screen build
 //! its own header. GPUI has no widget tree that survives a rebuild, so the shell
-//! is a view that stays mounted while its middle region is swapped. The sidebar,
-//! content and player bar are [`AnyView`] slots: `ui-library` and `ui-media`
-//! fill them through [`RootView::set_content`] and friends, and this file never
-//! names their types. That is what keeps the three agents independent.
+//! is a view that stays mounted while its middle region is swapped. The
+//! navigation bar, the content and the floating player are [`AnyView`] slots:
+//! `ui-library` and `ui-media` fill them through [`RootView::set_nav`],
+//! [`RootView::set_content`] and [`RootView::set_player_bar`], and this file
+//! never names their types. That is what keeps the three agents independent.
+//!
+//! The layout is the one DESIGN.md §3.1 describes: a top navigation strip, a
+//! full-width content area, and playback controls floating above the page rather
+//! than welded to its edges. There is no left rail, permanent or otherwise.
 //!
 //! # Window state
 //!
@@ -26,6 +31,7 @@ use gpui::{
     AnyView,
     App,
     Bounds,
+    BoxShadow,
     Context,
     Entity,
     FocusHandle,
@@ -51,16 +57,30 @@ use tsukimi_core::settings::{
 };
 use tsukimi_platform::i18n::t;
 
-use crate::theme::{
-    Mode,
-    Theme,
+use crate::{
+    library::shell::NAV_HEIGHT,
+    theme::{
+        Mode,
+        RADIUS_DIALOG,
+        SPACE_4,
+        Theme,
+    },
 };
 
-/// Expanded sidebar width. Matches `library::shell::SIDEBAR_WIDTH` so the two
-/// do not visibly disagree when the library shell lands in the slot.
-const SIDEBAR_WIDTH: f32 = 216.0;
-/// Height of the player bar reserved at the bottom of the window.
-const PLAYER_BAR_HEIGHT: f32 = 72.0;
+/// Height of the floating player bar.
+///
+/// 84 px: the transport controls need a seek row plus a control row, which is
+/// what `views::PlayerView` renders; 72 px was the attached strip's height and
+/// leaves too little room once the bar is inset from the window edges. The bar's
+/// outer footprint is this plus [`PLAYER_BAR_INSET`] below it.
+const PLAYER_BAR_HEIGHT: f32 = 84.0;
+
+/// Gap between the floating player bar and the window edges.
+///
+/// DESIGN.md §3.1 puts playback controls in the "Floating Controls" layer and
+/// §2.3's grid gives 12 px as the step for a separation that reads as deliberate
+/// rather than accidental.
+const PLAYER_BAR_INSET: f32 = 12.0;
 /// Smallest window the layout still makes sense at.
 const MIN_WINDOW_WIDTH: f32 = 720.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
@@ -72,8 +92,12 @@ actions!(
     [
         /// Go back one history entry in whatever owns the content area.
         NavigateBack,
-        /// Collapse or expand the sidebar.
-        ToggleSidebar,
+        /// Show or hide the top navigation bar.
+        ///
+        /// A full-screen viewing mode, not a layout switch: the bar is always
+        /// top navigation now (DESIGN.md §3.1), so the only thing a toggle can
+        /// meaningfully do is get out of the way while watching something.
+        ToggleNav,
         /// Show or hide the player bar.
         TogglePlayer,
         /// Move focus to the search input of the current screen.
@@ -99,7 +123,7 @@ actions!(
 pub fn default_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("alt-left", NavigateBack, Some("!Library")),
-        KeyBinding::new("ctrl-b", ToggleSidebar, Some("!Library")),
+        KeyBinding::new("ctrl-b", ToggleNav, Some("!Library")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("!Library")),
         KeyBinding::new("ctrl-p", TogglePlayer, None),
         // `space` is safe as a global: GPUI routes character input to a focused
@@ -127,10 +151,12 @@ pub struct RootView {
     ui_font: SharedString,
     focus_handle: FocusHandle,
 
-    sidebar_visible: bool,
+    /// Whether the top navigation bar is shown. Persisted, because a user who
+    /// hid it for a film expects it to stay hidden after a restart.
+    nav_visible: bool,
     player_visible: bool,
 
-    sidebar: Option<AnyView>,
+    nav: Option<AnyView>,
     content: Option<AnyView>,
     player_bar: Option<AnyView>,
 
@@ -175,9 +201,9 @@ impl RootView {
             theme,
             ui_font,
             focus_handle,
-            sidebar_visible: !stored.window.is_overlay,
+            nav_visible: !stored.window.is_overlay,
             player_visible: true,
-            sidebar: None,
+            nav: None,
             content: None,
             player_bar: None,
             last_persist: None,
@@ -187,9 +213,13 @@ impl RootView {
         }
     }
 
-    /// Installs the sidebar region.
-    pub fn set_sidebar(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
-        self.sidebar = Some(view.into());
+    /// Installs the top navigation bar.
+    ///
+    /// Deliberately not called `set_sidebar`: the bar spans the window above the
+    /// content, and the old name is what let it be mounted into a left rail
+    /// through a type alias while compiling cleanly.
+    pub fn set_nav(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
+        self.nav = Some(view.into());
         cx.notify();
     }
 
@@ -199,7 +229,7 @@ impl RootView {
         cx.notify();
     }
 
-    /// Installs the bottom player bar.
+    /// Installs the floating player bar.
     pub fn set_player_bar(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
         self.player_bar = Some(view.into());
         cx.notify();
@@ -213,10 +243,13 @@ impl RootView {
         &self.settings
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_visible = !self.sidebar_visible;
+    pub fn toggle_nav(&mut self, cx: &mut Context<Self>) {
+        self.nav_visible = !self.nav_visible;
+        // `is_overlay` is the settings field that already means "the navigation
+        // chrome is hidden"; reusing it keeps the sense of the stored value
+        // without a settings migration for a rename.
         self.settings.update(|settings| {
-            settings.window.is_overlay = !self.sidebar_visible;
+            settings.window.is_overlay = !self.nav_visible;
         });
         cx.notify();
     }
@@ -287,30 +320,34 @@ impl RootView {
         }
     }
 
-    fn render_sidebar(&self) -> impl IntoElement {
+    /// The top navigation strip.
+    ///
+    /// Full width, fixed height, no background of its own: DESIGN.md §3.2 asks
+    /// for a bar that is "compact and visually unobtrusive", which is why it sits
+    /// directly on the page colour with no border and no raised surface. The
+    /// library's own bar view supplies its contents; this only reserves the slot.
+    fn render_nav(&self) -> impl IntoElement {
         let theme = self.theme;
         let base = || {
             div()
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_center()
                 .flex_shrink_0()
-                .h_full()
-                .w(px(SIDEBAR_WIDTH))
-                .bg(theme.surface)
-                .border_r_1()
-                .border_color(theme.border)
-                .p_3()
-                .gap_1()
+                .w_full()
+                .h(px(NAV_HEIGHT))
+                .bg(theme.background)
         };
 
-        if let Some(view) = self.sidebar.clone() {
+        if let Some(view) = self.nav.clone() {
             return base().child(view);
         }
 
-        // Placeholder for the case where no sidebar view was installed. The
-        // `ui-library`/`ui-media` tags name the module that owns the region, so
-        // they stay untranslated: they are developer diagnostics, not UI copy.
+        // Placeholder for the case where no nav view was installed. The module tag
+        // stays untranslated: it is a developer diagnostic, not UI copy.
         base()
+            .px_4()
+            .justify_between()
             .child(
                 div()
                     .text_sm()
@@ -322,7 +359,7 @@ impl RootView {
                 div()
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child("sidebar · ui-library"),
+                    .child("nav · ui-library"),
             )
     }
 
@@ -365,6 +402,14 @@ impl RootView {
         )
     }
 
+    /// The floating player bar.
+    ///
+    /// DESIGN.md §3.1 puts playback in the "Floating Controls" layer and §2.5
+    /// gives that layer an elevated surface with a subtle shadow, so this is an
+    /// inset panel rather than a strip welded to the bottom edge. It is rendered
+    /// inside a bottom-padded column by `render`, which is what keeps the
+    /// content area from running underneath it: overlap would hide the last row
+    /// of a grid behind the transport controls.
     fn render_player_bar(&self) -> impl IntoElement {
         let theme = self.theme;
         let base = || {
@@ -374,11 +419,17 @@ impl RootView {
                 .flex_shrink_0()
                 .w_full()
                 .h(px(PLAYER_BAR_HEIGHT))
-                .px_4()
+                .px(px(SPACE_4))
                 .gap_3()
-                .bg(theme.surface_raised)
-                .border_t_1()
+                .rounded(px(RADIUS_DIALOG))
+                .bg(theme.surface_elevated)
+                .border_1()
                 .border_color(theme.border)
+                .shadow(vec![
+                    BoxShadow::new(px(0.0), px(6.0), theme.shadow)
+                        .blur_radius(px(18.0))
+                        .spread_radius(px(-4.0)),
+                ])
         };
 
         if let Some(view) = self.player_bar.clone() {
@@ -445,8 +496,8 @@ impl Render for RootView {
                 let _ = view;
                 cx.propagate();
             }))
-            .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| {
-                view.toggle_sidebar(cx);
+            .on_action(cx.listener(|view, _: &ToggleNav, _, cx| {
+                view.toggle_nav(cx);
             }))
             .on_action(cx.listener(|view, _: &TogglePlayer, _, cx| {
                 view.toggle_player(cx);
@@ -467,17 +518,37 @@ impl Render for RootView {
                 tracing::debug!("PreviousTrack reached the shell with no handler below");
                 cx.propagate();
             }))
+            // DESIGN.md §3.1: "Primary navigation should be positioned at the
+            // top", with the content area full width beneath it. The root is a
+            // column, so the bar is a sibling *above* the content rather than a
+            // column beside it — that is the whole difference from the rail this
+            // replaced.
+            .when(self.nav_visible, |column| column.child(self.render_nav()))
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
                     .overflow_hidden()
-                    .when(self.sidebar_visible, |row| row.child(self.render_sidebar()))
                     .child(self.render_content()),
             )
-            .when(self.player_visible, |col| {
-                col.child(self.render_player_bar())
+            // The floating player is inside the column, padded off the window
+            // edges on three sides. It is only mounted when a bar was installed:
+            // an empty placeholder would float over the content and claim clicks
+            // for a player that does not exist.
+            .when(self.player_visible && self.player_bar.is_some(), |column| {
+                column.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .pt(px(PLAYER_BAR_INSET))
+                        .px(px(PLAYER_BAR_INSET))
+                        .pb(px(PLAYER_BAR_INSET))
+                        .child(self.render_player_bar()),
+                )
             })
     }
 }
@@ -525,10 +596,26 @@ pub fn open_main_window(settings: SettingsHandle, cx: &mut App) {
                     None,
                     cx,
                 );
-                root.set_sidebar(shell.sidebar, cx);
+                // The shell's two halves go into the two slots that match what
+                // they are: the bar spans the window above the content, and the
+                // content owns the full width below it (DESIGN.md §3.1).
+                root.set_nav(shell.nav, cx);
                 root.set_content(shell.content, cx);
                 root
             });
+
+            // The player, in the order that matters: the service must exist before
+            // the library can dispatch a play request, and it needs the root entity
+            // to have a bar to install into. `open_main_window` is the first point
+            // where both are true, which is why the wiring lives here rather than in
+            // the media crate.
+            // A second install means a handler is already present, which is not an
+            // error, so the flag is logged rather than asserted on.
+            if !crate::media::service::install(root.read(cx).settings().clone(), cx) {
+                tracing::debug!("a playback handler was already installed");
+            }
+            crate::media::service::attach_root(&root, cx);
+
             room_for_close(&root, window, cx);
             root
         },
@@ -668,7 +755,7 @@ mod tests {
     /// regression there produces a running application with an empty shell and
     /// no error. Asserting it here is what turns that silence into a failure.
     #[gpui::test]
-    fn the_shell_installs_sidebar_and_content(cx: &mut TestAppContext) {
+    fn the_shell_installs_nav_and_content(cx: &mut TestAppContext) {
         cx.update(crate::library::install);
         // The shell reads the theme from the GPUI global, so the app's startup
         // order has to install it first. Reproduced here rather than mocked, so
@@ -684,11 +771,11 @@ mod tests {
             );
             // Mirrors `open_main_window`'s wiring without opening a window.
             let mut filled = (true, true);
-            filled.0 = shell.sidebar.entity_id() != shell.content.entity_id();
+            filled.0 = shell.nav.entity_id() != shell.content.entity_id();
             filled.1 = true;
             filled
         });
-        assert!(root.0, "sidebar and content must be distinct entities");
+        assert!(root.0, "nav and content must be distinct entities");
         assert!(root.1);
     }
 }

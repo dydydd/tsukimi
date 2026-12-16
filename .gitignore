@@ -13,3 +13,18 @@
 /crates/tsukimi/po/tsukimi.pot
 /.mtest
 /.mpfx
+# Verification scratch: a local Jellyfin instance and the tokens/URLs used to
+# drive it. These contain a live api_key, so they must never be committed.
+/.jf/
+/.jfroot/
+/.jftok
+/.jfuid
+/.jfdir
+/.streamurl
+/.e2e/
+/.e2e-mpv/
+/.a.json
+/.u.json
+/.items.json
+/.lib.json
+/.oa.json

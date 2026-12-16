@@ -35,8 +35,10 @@ pub mod widgets;
 pub use shell::{
     ContentView,
     LibraryShell,
+    NavLibrary,
+    SharedLibraries,
     ShellContext,
-    SidebarView,
+    TopNavView,
 };
 
 /// Binds the keymaps this module's views listen for.

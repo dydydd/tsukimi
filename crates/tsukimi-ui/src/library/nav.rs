@@ -142,6 +142,37 @@ impl SharedRouter {
     }
 }
 
+/// Whether the sidebar rail is expanded, shared by both halves of the shell.
+///
+/// The rail's collapse state cannot live in either view: [`super::SidebarView`]
+/// draws it and the content area's `SidebarToggle` action has to reach it, but
+/// the two are separate entities with no handle on each other. One `Cell` behind
+/// an `Rc`, cloned through the [`super::ShellContext`], is the smallest thing
+/// that lets the action and the rail agree.
+#[derive(Clone)]
+pub struct SharedSidebar {
+    expanded: Rc<std::cell::Cell<bool>>,
+}
+
+impl SharedSidebar {
+    pub fn new(expanded: bool) -> Self {
+        Self {
+            expanded: Rc::new(std::cell::Cell::new(expanded)),
+        }
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.expanded.get()
+    }
+
+    /// Flips the rail and returns the new state.
+    pub fn toggle(&self) -> bool {
+        let next = !self.expanded.get();
+        self.expanded.set(next);
+        next
+    }
+}
+
 /// What a screen can ask the shell to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavCommand {

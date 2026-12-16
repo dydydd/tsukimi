@@ -262,7 +262,13 @@ impl JellyfinClient {
             server_type,
             token: String::new(),
             user_id: String::new(),
-            device_id: String::new(),
+            // A real server rejects `Users/AuthenticateByName` with a 400 when
+            // `DeviceId` is empty ("The value cannot be an empty string"), so a
+            // client that has not been told which device it is must mint one
+            // rather than send a blank. It stays stable for the life of this
+            // client; `restore_session` replaces it with the persisted value so
+            // a reconnecting install keeps the identity the server knows.
+            device_id: uuid::Uuid::new_v4().to_string(),
             device_name: host,
             app_name: APP_ID.to_string(),
             app_version: VERSION.to_string(),
@@ -275,13 +281,15 @@ impl JellyfinClient {
 
     /// Resumes a persisted [`crate::models::Account`] without a round trip.
     ///
-    /// [`crate::models::Account`] carries no server type today, so this falls
-    /// back to [`ServerType::default`] — the same `None → default` fallback the
-    /// legacy client used. Callers that know better must say so with
-    /// [`Self::with_server_type`].
+    /// The protocol comes from the account, via
+    /// [`crate::models::Account::server_type`] — **not** from
+    /// [`ServerType::default`], which is Emby. This is what a returning user's
+    /// reconnect rides on: writing the right type at login and then falling back
+    /// to the default here would reconnect every Jellyfin account on the wrong
+    /// protocol, which fails on the second launch rather than the first.
     pub fn from_account(account: &crate::models::Account) -> Result<Self> {
         let server = normalize_server_url(&account.server_url)?;
-        let mut client = Self::new(server, ServerType::default())?;
+        let mut client = Self::new(server, account.server_type())?;
         client.token = account.access_token.clone();
         client.user_id = account.user_id.clone();
         // The legacy build persisted one device UUID for the whole install and
@@ -385,6 +393,9 @@ impl JellyfinClient {
             user_id: self.user_id.clone(),
             username: String::new(),
             access_token: self.token.clone(),
+            // The concrete protocol, never `None`: `None` means "blob written
+            // before the field existed", and a live session always knows.
+            server_type: Some(self.server_type),
         }
     }
 

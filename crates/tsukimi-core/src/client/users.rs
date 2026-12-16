@@ -78,6 +78,9 @@ impl JellyfinClient {
             user_id: self.user_id().to_string(),
             username: username.to_string(),
             access_token: self.access_token().to_string(),
+            // Persisted sessions carry the concrete protocol so a reconnect
+            // lands on the same one; see `Account::server_type`.
+            server_type: Some(self.server_type()),
         }
     }
 }

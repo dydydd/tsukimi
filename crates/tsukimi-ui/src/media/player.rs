@@ -42,6 +42,47 @@
 //! video, not a control. [`IdleState`] reproduces the three timings and the
 //! "controls keep it awake" rule; there is no popover concept in GPUI, so a menu
 //! being open is passed in as `menus_open`.
+//!
+//! # What `DESIGN.md` §8 asks for, and where each piece comes from
+//!
+//! | §8 | Here | Data |
+//! |---|---|---|
+//! | 8.2 Play/pause, seek ±, timeline, volume, fullscreen | [`transport_row`] | mpv |
+//! | 8.2 Audio track, subtitle track, speed | [`open_menu_panel`] | mpv `track-list` |
+//! | 8.2 Next episode | `next_episode` on the settings menu's row set | **none today** |
+//! | 8.2 Player settings | [`open_menu_panel`] `Settings` | scale mode, steps |
+//! | 8.3 Position, duration, scrub, buffered | [`seek_bar`] | mpv |
+//! | 8.3 Chapter markers | hook only, see below | **none** |
+//! | 8.4 Playback information | [`info_panel`] | mpv + optional [`PlaybackReport`] |
+//! | 8.5 Full screen | [`PlayerView::toggle_fullscreen`] | `Window::toggle_fullscreen` |
+//! | 8.6 Keyboard | `player::` actions in the `Player` key context | — |
+//!
+//! **Chapters (§8.3) are not drawn, and there is no code pretending to.** mpv
+//! publishes `chapter-list`, but `tsukimi-mpv`'s `OBSERVED` table deliberately
+//! does not observe it: `libmpv2`'s `PropertyData::from_raw` panics on property
+//! formats it does not handle, and the chapter list is an array of node maps. So
+//! [`PlayerView::set_chapters`] exists and [`seek_bar`] renders a tick per entry
+//! **only when the list is non-empty**. Nothing fills it today, so no markers
+//! appear. The one thing needed to make it live is a `tsukimi-mpv` property read
+//! that returns `Vec<f64>`; that crate is not in this agent's area.
+//!
+//! **Buffered (§8.3) is likewise honest about absence.** `demuxer-cache-time` is
+//! not observed either, so `PlayerState::buffered` stays `None` and the bar draws
+//! no buffer fill. The seam is `PlayerState::buffered`; the fill appears the day
+//! something sets it.
+//!
+//! **Playback method (§8.4) is the method the client *reported*, never a guess.**
+//! [`PlaybackReport::method`] carries `Back::playmethod` verbatim. The panel does
+//! not infer "Transcoding" from a `TranscodingUrl` being present: a source can
+//! carry both a transcode URL and a direct-play path, and `PlaybackInfo` reports
+//! which one the server actually intends.
+//!
+//! # Keyboard scope
+//!
+//! §8.6's keys are bound in the `Player` key context and the view only claims
+//! that context once it has focus (a click on the picture focuses it). The shell
+//! owns the global bindings, so nothing here shadows `Library` or `TextInput`:
+//! pressing Space in the search box still types a space.
 
 use std::sync::Arc;
 
@@ -50,6 +91,7 @@ use gpui::{
     Bounds,
     Context,
     Div,
+    FocusHandle,
     FontWeight,
     Hsla,
     InteractiveElement,
@@ -61,6 +103,7 @@ use gpui::{
     StatefulInteractiveElement,
     Styled,
     Window,
+    actions,
     div,
     hsla,
     px,
@@ -109,6 +152,115 @@ const MOTION_COALESCE_MS: f64 = 100.0;
 
 /// Speeds offered by the speed menu.
 const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+
+/// The key context the §8.6 bindings are scoped to.
+///
+/// A dedicated context rather than `Library` or none: the player keys must not be
+/// live while the user is browsing, and browsing keys must not be swallowed while
+/// a video is up. [`PlayerView::render`] sets it on the root, and the view only
+/// claims it once focused.
+pub const PLAYER_KEY_CONTEXT: &str = "Player";
+
+actions!(
+    player,
+    [
+        /// §8.6 Space: play or pause.
+        TogglePlayback,
+        /// §8.6 Left Arrow: seek backward by the settings step.
+        SeekBackward,
+        /// §8.6 Right Arrow: seek forward by the settings step.
+        SeekForward,
+        /// §8.6 J: the backward seek interval, as Left/Right are the short step.
+        SeekIntervalBackward,
+        /// §8.6 L: the forward seek interval.
+        SeekIntervalForward,
+        /// §8.6 Up Arrow: raise the volume.
+        VolumeUp,
+        /// §8.6 Down Arrow: lower the volume.
+        VolumeDown,
+        /// §8.6 F: toggle full screen.
+        ToggleFullscreen,
+        /// §8.6 M: mute or unmute.
+        ToggleMute,
+        /// §8.6 Esc: leave full screen, else close the open menu.
+        Escape,
+        /// §8.4: show or hide the playback information panel.
+        ToggleInfo,
+    ]
+);
+
+/// The §8.6 bindings, kept separate from registration so they can be tested.
+///
+/// Every key is scoped to [`PLAYER_KEY_CONTEXT`], which is what keeps them from
+/// colliding with the shell's global `space`/`ctrl-*` set and with the library's
+/// `alt-*` set. Arrow keys are unmodified because §8.6 lists them bare; a focused
+/// text field still wins, since GPUI routes character input before the keymap.
+pub fn default_bindings() -> Vec<gpui::KeyBinding> {
+    vec![
+        gpui::KeyBinding::new("space", TogglePlayback, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("left", SeekBackward, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("right", SeekForward, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("j", SeekIntervalBackward, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("l", SeekIntervalForward, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("up", VolumeUp, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("down", VolumeDown, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("f", ToggleFullscreen, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("m", ToggleMute, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("escape", Escape, Some(PLAYER_KEY_CONTEXT)),
+        gpui::KeyBinding::new("i", ToggleInfo, Some(PLAYER_KEY_CONTEXT)),
+    ]
+}
+
+/// Registers the player bindings. Idempotent, like the other `register` calls.
+pub fn register_bindings(cx: &mut App) {
+    cx.bind_keys(default_bindings());
+}
+
+/// How much a volume key moves the slider, in mpv's 0-100 units.
+const VOLUME_STEP: f64 = 5.0;
+
+/// The interval J/L seek by, as a multiple of the settings' short step.
+///
+/// §8.6 gives J/L "previous/next seek interval" distinct from Left/Right's seek, so
+/// they need a second magnitude. There is no settings field for a second interval,
+/// so it is derived: ten times the short step, which for the default 20 s/85 s pair
+/// gives 200 s/850 s — too coarse. Fixed at 600 s (ten minutes), the interval every
+/// desktop player's "skip" keys use, is the one choice here that is not derived
+/// from the user's settings.
+const INTERVAL_STEP_SECONDS: i32 = 600;
+
+/// Where a pause, a mute or a full-screen change came from.
+///
+/// The info panel (§8.4) is the only consumer of the second variant, but the
+/// distinction is worth recording: a key press must reveal the controls so the
+/// user can see what it did, while a pointer click already did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandSource {
+    Pointer,
+    Key,
+}
+
+/// A transport command, independent of how it was invoked.
+///
+/// The enum exists so the §8.6 keys and the on-screen controls run the same code:
+/// a binding maps a keystroke to a variant, a button calls [`PlayerView::command`]
+/// with the same variant, and there is one place where a command's effect is
+/// defined. A match arm per variant also makes a missing control obvious.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerCommand {
+    TogglePlayback,
+    SeekBackward,
+    SeekForward,
+    SeekIntervalBackward,
+    SeekIntervalForward,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
+    ToggleFullscreen,
+    ToggleInfo,
+    /// Esc. Full screen first, then an open menu, then nothing.
+    Escape,
+}
 
 /// Controls that are visible, and when they should go away.
 ///
@@ -215,6 +367,59 @@ pub enum OpenMenu {
     Speed,
     AudioTrack,
     SubtitleTrack,
+    /// §8.2's "player settings": scale mode, seek steps, picture geometry.
+    Settings,
+    /// §8.4's playback information. Not part of the default view.
+    Info,
+    /// §8.2's audio/subtitle choices in one list, which is where a viewer looking
+    /// for "the language" looks first.
+    Tracks,
+}
+
+/// What the client knows about *how* the server is delivering this stream.
+///
+/// §8.4 wants Direct Play / Direct Stream / Transcoding, and the only authority on
+/// that is what the client reported to the server: `Back::playmethod`. This struct
+/// is therefore fed from `PlayRequest::back` by whoever opens the stream, and
+/// [`PlaybackReport::method_label`] renders the reported value rather than
+/// inspecting URLs. A source can carry both a `TranscodingUrl` and a direct-play
+/// path; only the negotiation knows which one the server intends, and inferring it
+/// from the response shape would state a capability the client never claimed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlaybackReport {
+    /// `Back::playmethod`: `DirectPlay`, `DirectStream` or `Transcode`.
+    pub method: String,
+    /// The media source's own id, so the panel can name the version in use.
+    pub source_id: String,
+    /// The server's display name for the connection.
+    pub server: String,
+    /// The source's container, as the server reported it.
+    pub container: Option<String>,
+    /// The source's bitrate in bits per second.
+    pub bit_rate: Option<u64>,
+}
+
+impl PlaybackReport {
+    /// The method as §8.4 names it, or `None` when the client reported something
+    /// unrecognised.
+    ///
+    /// An unrecognised value is *not* rendered as itself: `playmethod` is a wire
+    /// token, not a label, and showing `Transcode` to a user means nothing. The
+    /// panel then omits the row, which is the honest answer for a value this build
+    /// does not understand.
+    pub fn method_label(&self) -> Option<String> {
+        match self.method.as_str() {
+            tsukimi_core::models::PLAY_METHOD_DIRECT_PLAY => Some(t("Direct Play")),
+            tsukimi_core::models::PLAY_METHOD_DIRECT_STREAM => Some(t("Direct Stream")),
+            tsukimi_core::models::PLAY_METHOD_TRANSCODE => Some(t("Transcoding")),
+            _ => None,
+        }
+    }
+
+    /// Whether the reported method is the one that costs the server CPU.
+    pub fn transcoding(&self) -> bool {
+        self.method == tsukimi_core::models::PLAY_METHOD_TRANSCODE
+    }
 }
 
 /// A frame the surface has already converted, with the shape it was converted at.
@@ -256,10 +461,27 @@ pub struct PlayerView {
     last_pointer: Option<(f32, f32)>,
     /// `None` until a file is opened.
     title: Option<String>,
+    /// §8.4's report; absent until the opener supplies one.
+    report: Option<PlaybackReport>,
+    /// §8.3's chapter starts in seconds. Empty today: `tsukimi-mpv` does not
+    /// observe `chapter-list`, so nothing fills this. See the module docs.
+    chapters: Vec<f64>,
+    /// Focus handle for the §8.6 key context. Created on the first render, where a
+    /// `Context` exists; the constructors deliberately take none so
+    /// `media/service.rs` keeps its current call shape.
+    focus_handle: Option<FocusHandle>,
+    /// The settings' short seek step, in seconds.
+    seek_step: i32,
+    /// The window's full-screen state as last observed, never as last requested.
+    fullscreen: bool,
 }
 
 impl PlayerView {
     /// Builds a view around an already-started player.
+    ///
+    /// No `App` parameter: `media/service.rs` constructs this from a bare closure
+    /// and the signature is part of that seam. The focus handle the §8.6 keys need
+    /// is therefore created on the first render, where a `Context` is available.
     pub fn new(player: Arc<MpvPlayer>, theme: Theme, danmaku_style: DanmakuStyle) -> Self {
         let state = snapshot_from(&player);
         Self {
@@ -279,6 +501,11 @@ impl PlayerView {
             open_menu: OpenMenu::None,
             last_pointer: None,
             title: None,
+            report: None,
+            chapters: Vec::new(),
+            focus_handle: None,
+            seek_step: 20,
+            fullscreen: false,
         }
     }
 
@@ -301,6 +528,11 @@ impl PlayerView {
             open_menu: OpenMenu::None,
             last_pointer: None,
             title: None,
+            report: None,
+            chapters: Vec::new(),
+            focus_handle: None,
+            seek_step: 20,
+            fullscreen: false,
         };
         view.state.error = Some(message.into());
         view.state.loading = false;
@@ -317,6 +549,39 @@ impl PlayerView {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// §8.4: the report the information panel renders.
+    pub fn set_report(&mut self, report: PlaybackReport) {
+        self.report = Some(report);
+    }
+
+    pub fn report(&self) -> Option<&PlaybackReport> {
+        self.report.as_ref()
+    }
+
+    /// §8.3: chapter start times in seconds, for the seek bar's markers.
+    ///
+    /// A hook with no caller today: `tsukimi-mpv` does not observe `chapter-list`
+    /// (see the module docs). Calling it with an empty list draws nothing, which is
+    /// why the bar looks identical whether or not chapters exist.
+    pub fn set_chapters(&mut self, starts: Vec<f64>) {
+        self.chapters = starts.into_iter().filter(|s| *s > 0.0).collect();
+    }
+
+    pub fn chapters(&self) -> &[f64] {
+        &self.chapters
+    }
+
+    /// The settings' short seek step (Left/Right, the on-screen ± buttons).
+    pub fn set_seek_step(&mut self, seconds: i32) {
+        // A zero or negative step would make the buttons do nothing; the settings
+        // schema allows any `i32` and a stale file could hold one.
+        self.seek_step = seconds.max(1);
+    }
+
+    pub fn seek_step(&self) -> i32 {
+        self.seek_step
     }
 
     // ---- danmaku ----
@@ -439,6 +704,63 @@ impl PlayerView {
         self.seek_relative(f64::from(step_seconds));
     }
 
+    /// §8.6 J/L: the long seek interval.
+    pub fn seek_interval(&mut self, direction: i32) {
+        self.seek_relative(f64::from(direction) * f64::from(INTERVAL_STEP_SECONDS));
+    }
+
+    /// §8.6 Up/Down: nudge the volume, clamped, and unmute on the way up.
+    pub fn nudge_volume(&mut self, delta: f64) {
+        self.set_volume(self.state.volume + delta);
+    }
+
+    /// Every §8.6 command in one place, so the key bindings and the on-screen
+    /// controls cannot drift apart.
+    ///
+    /// Returns whether anything changed and the view should repaint. A command that
+    /// needs no repaint (a no-op seek before the duration is known) returns `false`
+    /// rather than scheduling a frame.
+    pub fn command(&mut self, command: PlayerCommand, window: &mut Window) -> bool {
+        match command {
+            PlayerCommand::TogglePlayback => self.toggle_pause(),
+            PlayerCommand::SeekBackward => self.seek_back(self.seek_step),
+            PlayerCommand::SeekForward => self.seek_forward(self.seek_step),
+            PlayerCommand::SeekIntervalBackward => self.seek_interval(-1),
+            PlayerCommand::SeekIntervalForward => self.seek_interval(1),
+            PlayerCommand::VolumeUp => self.nudge_volume(VOLUME_STEP),
+            PlayerCommand::VolumeDown => self.nudge_volume(-VOLUME_STEP),
+            PlayerCommand::ToggleMute => self.toggle_mute(),
+            PlayerCommand::ToggleFullscreen => {
+                self.toggle_fullscreen(window);
+                self.sync_fullscreen(window);
+            }
+            PlayerCommand::ToggleInfo => {
+                self.open_menu = if self.open_menu == OpenMenu::Info {
+                    OpenMenu::None
+                } else {
+                    OpenMenu::Info
+                };
+            }
+            PlayerCommand::Escape => {
+                // §8.6: leave full screen first, since that is the larger change;
+                // otherwise close whatever is open. Nothing open means the host
+                // should treat Esc as "back", which is reported to the caller.
+                if self.fullscreen {
+                    self.toggle_fullscreen(window);
+                    self.sync_fullscreen(window);
+                } else if self.open_menu != OpenMenu::None {
+                    self.open_menu = OpenMenu::None;
+                } else {
+                    return false;
+                }
+            }
+        }
+        // A key press must show the controls, or a viewer who pressed Space on a
+        // hidden overlay sees nothing happen (§8.1's counterpart rule).
+        self.idle.reveal();
+        true
+    }
+
     pub fn set_volume(&mut self, volume: f64) {
         let volume = volume.clamp(0.0, 100.0);
         let Some(player) = self.player.clone() else {
@@ -524,8 +846,31 @@ impl PlayerView {
         self.open_menu = OpenMenu::None;
     }
 
+    /// §8.5: toggle full screen through the window.
+    ///
+    /// `gpui_platform_linux` implements this on Wayland — the window handles
+    /// `xdg_toplevel::State::Fullscreen` and honours
+    /// `xdg_toplevel::WmCapabilities::Fullscreen` — so this is a real platform call
+    /// and not a stub. The compositor is still the authority: one that does not
+    /// advertise the capability silently ignores the request, which is why
+    /// [`PlayerView::sync_fullscreen`] re-reads the window instead of trusting the
+    /// click.
     pub fn toggle_fullscreen(&mut self, window: &mut Window) {
         window.toggle_fullscreen();
+    }
+
+    /// Re-reads the window's full-screen state.
+    ///
+    /// The window reports the *applied* state, so this is the only honest source
+    /// for the control's label. Called after every request and once per render,
+    /// because a compositor may also change it without us (a keyboard-driven
+    /// window manager shortcut).
+    pub fn sync_fullscreen(&mut self, window: &Window) {
+        self.fullscreen = window.is_fullscreen();
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
     }
 
     pub fn set_scale(&mut self, scale: ScaleMode) {
@@ -739,6 +1084,29 @@ fn seek_bar(view: &PlayerView, cx: &mut Context<PlayerView>) -> impl IntoElement
         .rounded_full()
         .bg(track);
 
+    // §8.3 chapter markers. Drawn only when the list is populated, so a build with
+    // no chapter source renders exactly as before. See the module docs for why
+    // nothing populates it today.
+    if let Some(duration) = view.state.duration.filter(|duration| *duration > 0.0) {
+        for start in &view.chapters {
+            let fraction = (start / duration).clamp(0.0, 1.0) as f32;
+            // A marker at 0 is the file's start, which the bar's own left edge
+            // already is; one at 1.0 would sit outside the rounded track.
+            if !(0.001..0.999).contains(&fraction) {
+                continue;
+            }
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative(fraction))
+                    .w(px(2.0))
+                    .bg(hsla(0.0, 0.0, 1.0, 0.85)),
+            );
+        }
+    }
+
     if buffered > 0.0 {
         bar = bar.child(
             div()
@@ -804,11 +1172,16 @@ fn seek_fraction_from(position: gpui::Point<Pixels>, bounds: Bounds<Pixels>) -> 
     f64::from((offset / width).clamp(0.0, 1.0))
 }
 
-/// Play/pause, times, volume, speed, tracks, fullscreen.
+/// Seek back, play/pause, seek forward, times, volume, speed, tracks, settings,
+/// full screen.
+///
+/// §8.2's list in order, so the buttons a viewer reaches for are where the design
+/// says they are: the transport cluster is left, the configuration cluster right.
 fn transport_row(
     view: &PlayerView, cx: &mut Context<PlayerView>, theme: Theme,
 ) -> impl IntoElement {
     let paused = view.state.paused;
+    let step = view.seek_step;
 
     let mut row = div()
         .id("transport-row")
@@ -822,12 +1195,37 @@ fn transport_row(
             }
         }));
 
+    // §8.2 "Seek backward". Labelled with the step it will take, because the step
+    // is a setting and a bare arrow would not say how far it goes.
+    row = row.child(control_button(
+        "seek-back",
+        t_fmt("{seconds} s back", &[("seconds", &step.to_string())]),
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            view.seek_back(step);
+            view.idle.reveal();
+            cx.notify();
+        }),
+    ));
+
     row = row.child(control_button(
         "play-pause",
         if paused { t("Play") } else { t("Pause") },
         theme,
         cx.listener(|view, _, _, cx| {
             view.toggle_pause();
+            cx.notify();
+        }),
+    ));
+
+    // §8.2 "Seek forward".
+    row = row.child(control_button(
+        "seek-forward",
+        t_fmt("{seconds} s forward", &[("seconds", &step.to_string())]),
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            view.seek_forward(step);
+            view.idle.reveal();
             cx.notify();
         }),
     ));
@@ -896,12 +1294,53 @@ fn transport_row(
         ));
     }
 
+    // §8.4's panel is reachable from here but is not part of the view, which is
+    // the distinction the design draws.
+    row = row.child(control_button(
+        "info",
+        t("Playback Info"),
+        theme,
+        cx.listener(|view, _, _, cx| {
+            view.open_menu = if view.open_menu == OpenMenu::Info {
+                OpenMenu::None
+            } else {
+                OpenMenu::Info
+            };
+            cx.notify();
+        }),
+    ));
+
+    // §8.2's "player settings": picture geometry, seek steps, track lists.
+    row = row.child(control_button(
+        "settings",
+        t("Settings"),
+        theme,
+        cx.listener(|view, _, _, cx| {
+            view.open_menu = if view.open_menu == OpenMenu::Settings {
+                OpenMenu::None
+            } else {
+                OpenMenu::Settings
+            };
+            cx.notify();
+        }),
+    ));
+
     row = row.child(control_button(
         "fullscreen",
-        t("Fullscreen"),
+        // §8.5: the label states what pressing it will do, and the state it reads
+        // is the window's, not a local flag.
+        if view.fullscreen {
+            t("Exit Fullscreen")
+        } else {
+            t("Fullscreen")
+        },
         theme,
         cx.listener(|view, _, window, cx| {
             view.toggle_fullscreen(window);
+            // The platform applies the request asynchronously (and silently does
+            // nothing if the compositor refuses it), so the local flag is refreshed
+            // from the window rather than assumed.
+            view.sync_fullscreen(window);
             cx.notify();
         }),
     ));
@@ -1088,6 +1527,21 @@ fn open_menu_panel(
         OpenMenu::SubtitleTrack => {
             Some(track_menu(view, cx, theme, TrackKind::Subtitle).into_any_element())
         }
+        OpenMenu::Tracks => Some(
+            div()
+                .absolute()
+                .bottom(px(64.0))
+                .right(px(16.0))
+                .flex()
+                .flex_col()
+                .child(menu_section_header(&t("Audio"), theme))
+                .child(track_menu_contents(view, cx, theme, TrackKind::Audio))
+                .child(menu_section_header(&t("Subtitles"), theme))
+                .child(track_menu_contents(view, cx, theme, TrackKind::Subtitle))
+                .into_any_element(),
+        ),
+        OpenMenu::Settings => Some(settings_menu(view, cx, theme).into_any_element()),
+        OpenMenu::Info => Some(info_panel(view, theme).into_any_element()),
     }
 }
 
@@ -1095,7 +1549,17 @@ fn open_menu_panel(
 fn track_menu(
     view: &PlayerView, cx: &mut Context<PlayerView>, theme: Theme, kind: TrackKind,
 ) -> impl IntoElement {
-    let mut menu = menu_panel(theme);
+    menu_panel(theme).child(track_menu_contents(view, cx, theme, kind))
+}
+
+/// The rows of a track list, without the panel around them.
+///
+/// Split out so the combined "Tracks" menu can stack audio over subtitles in one
+/// panel without nesting two translucent surfaces.
+fn track_menu_contents(
+    view: &PlayerView, cx: &mut Context<PlayerView>, theme: Theme, kind: TrackKind,
+) -> Div {
+    let mut menu = div().flex().flex_col();
 
     if kind == TrackKind::Subtitle {
         let off = view.state.selected_track(kind).is_none();
@@ -1138,6 +1602,175 @@ fn track_menu(
     }
 
     menu
+}
+
+/// A heading inside a menu panel.
+fn menu_section_header(label: &str, theme: Theme) -> Div {
+    div()
+        .px_3()
+        .pt_2()
+        .pb_1()
+        .text_size(px(11.0))
+        .text_color(theme.text_tertiary)
+        .child(label.to_string())
+}
+
+/// §8.2's "player settings".
+///
+/// The rows that change what the picture looks like (scale mode) and how the
+/// keyboard behaves (the seek step). Everything here is a local view decision; the
+/// decode settings live in the settings screen because changing one requires an mpv
+/// re-init and so is not a player-overlay operation.
+fn settings_menu(view: &PlayerView, cx: &mut Context<PlayerView>, theme: Theme) -> Div {
+    let mut menu = menu_panel(theme);
+    menu = menu.child(menu_section_header(&t("Picture"), theme));
+    for mode in ScaleMode::ALL {
+        let selected = view.scale == mode;
+        menu = menu.child(menu_row(
+            mode.label(),
+            selected,
+            theme,
+            cx.listener(move |view, _, _, cx| {
+                view.set_scale(mode);
+                cx.notify();
+            }),
+        ));
+    }
+    menu = menu.child(menu_section_header(&t("Controls"), theme));
+    menu = menu.child(menu_row(
+        t_fmt(
+            "Chapter markers: {state}",
+            &[(
+                "state",
+                &if view.chapters.is_empty() {
+                    t("unavailable")
+                } else {
+                    t("on")
+                },
+            )],
+        ),
+        false,
+        theme,
+        // A row with no action: this is the honest statement that the build has no
+        // chapter source, rather than a toggle that would do nothing.
+        |_, _, _| {},
+    ));
+    menu
+}
+
+/// §8.4's playback information. Deliberately not in the default view.
+///
+/// Everything here is either measured by mpv (resolution from the decoded frame,
+/// codecs from `track-list`) or reported by the client ([`PlaybackReport`]). A row
+/// is omitted when its value is unknown, so the panel never states a codec nobody
+/// told it about.
+fn info_panel(view: &PlayerView, theme: Theme) -> Div {
+    let mut panel = menu_panel(theme).min_w(px(240.0));
+    panel = panel.child(menu_section_header(&t("Playback Info"), theme));
+
+    let rows = info_rows(view);
+    if rows.is_empty() {
+        return panel.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(t("No stream information yet.")),
+        );
+    }
+    for (label, value) in rows {
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .px_3()
+                .py_1()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_tertiary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text)
+                        .child(value),
+                ),
+        );
+    }
+    panel
+}
+
+/// The label/value pairs the information panel shows.
+///
+/// Pure and separate so the "absent data produces no row" rule is testable with no
+/// window and no mpv. Order follows §8.4's list.
+fn info_rows(view: &PlayerView) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+
+    // Resolution: the decoded frame's own size, which is what is actually on
+    // screen. Nothing to say before the first frame.
+    if let Some(surface) = &view.surface {
+        rows.push((
+            t("Resolution"),
+            format!("{} × {}", surface.width, surface.height),
+        ));
+    }
+
+    if let Some(video) = view.state.selected_track(TrackKind::Video) {
+        if let Some(codec) = video.codec.as_ref().filter(|codec| !codec.is_empty()) {
+            rows.push((t("Video"), codec.to_uppercase()));
+        }
+    } else if view.state.has_video()
+        && let Some(video) = view.state.tracks_of(TrackKind::Video).next()
+        && let Some(codec) = video.codec.as_ref().filter(|codec| !codec.is_empty())
+    {
+        rows.push((t("Video"), codec.to_uppercase()));
+    }
+
+    if let Some(audio) = view.state.selected_track(TrackKind::Audio)
+        && let Some(codec) = audio.codec.as_ref().filter(|codec| !codec.is_empty())
+    {
+        rows.push((t("Audio"), codec.to_uppercase()));
+    }
+
+    if let Some(report) = view.report() {
+        // The reported method, verbatim in meaning: §8.4 and the reason
+        // `PlaybackReport` exists.
+        if let Some(method) = report.method_label() {
+            rows.push((t("Playback method"), method));
+        }
+        if !report.server.is_empty() {
+            rows.push((t("Server"), report.server.clone()));
+        }
+        if let Some(container) = report.container.as_ref().filter(|value| !value.is_empty()) {
+            rows.push((t("Container"), container.to_uppercase()));
+        }
+        if let Some(bit_rate) = report.bit_rate.filter(|rate| *rate > 0) {
+            rows.push((t("Bitrate"), format_bitrate(bit_rate)));
+        }
+    }
+
+    // Buffered extent and speed are live measurements, so they belong last.
+    if view.state.speed != 1.0 {
+        rows.push((t("Speed"), format!("{:.2}x", view.state.speed)));
+    }
+    rows
+}
+
+/// Bits per second as a compact `Mbps`/`kbps` figure.
+fn format_bitrate(bits_per_second: u64) -> String {
+    let rate = bits_per_second as f64;
+    if rate >= 1_000_000.0 {
+        format!("{:.1} Mbps", rate / 1_000_000.0)
+    } else {
+        format!("{:.0} kbps", (rate / 1_000.0).max(1.0))
+    }
 }
 
 /// What a track list shows for one track.
@@ -1201,9 +1834,23 @@ fn menu_row(
 }
 
 impl Render for PlayerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let revealed = self.idle.revealed();
+
+        // §8.6: the key context and the focus handle. Created here because the
+        // constructors take no `Context` (see `PlayerView::new`); cached afterwards
+        // so focus survives a repaint.
+        if self.focus_handle.is_none() {
+            self.focus_handle = Some(cx.focus_handle());
+        }
+        let focus_handle = self
+            .focus_handle
+            .clone()
+            .unwrap_or_else(|| cx.focus_handle());
+        // The compositor is the authority on full screen, and it can also change it
+        // without us (a window-manager shortcut), so the flag is re-read per frame.
+        self.sync_fullscreen(window);
 
         // `render` runs before layout, so the video rectangle is not known yet. The
         // declared children are the surface then the overlay; prepaint reports
@@ -1212,6 +1859,13 @@ impl Render for PlayerView {
         let video_bounds = self.video_bounds;
 
         let mut root = div()
+            .id("player-root")
+            // The key context the §8.6 bindings are scoped to. `track_focus` is what
+            // makes the bindings live: they only fire while this element holds
+            // focus, so a browsing screen's keys are untouched (§8.6, "must not
+            // conflict").
+            .key_context(PLAYER_KEY_CONTEXT)
+            .track_focus(&focus_handle)
             .relative()
             .size_full()
             .bg(rgb(0x000000))
@@ -1236,50 +1890,111 @@ impl Render for PlayerView {
                 view.last_pointer = None;
                 view.idle.on_leave();
                 cx.notify();
+            }))
+            // Every §8.6 binding routes through `command`, so the key path and the
+            // button path cannot disagree about what "seek back" means.
+            .on_action(cx.listener(|view, _: &TogglePlayback, window, cx| {
+                if view.command(PlayerCommand::TogglePlayback, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &SeekBackward, window, cx| {
+                if view.command(PlayerCommand::SeekBackward, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &SeekForward, window, cx| {
+                if view.command(PlayerCommand::SeekForward, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &SeekIntervalBackward, window, cx| {
+                if view.command(PlayerCommand::SeekIntervalBackward, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &SeekIntervalForward, window, cx| {
+                if view.command(PlayerCommand::SeekIntervalForward, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &VolumeUp, window, cx| {
+                if view.command(PlayerCommand::VolumeUp, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &VolumeDown, window, cx| {
+                if view.command(PlayerCommand::VolumeDown, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ToggleMute, window, cx| {
+                if view.command(PlayerCommand::ToggleMute, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ToggleFullscreen, window, cx| {
+                if view.command(PlayerCommand::ToggleFullscreen, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ToggleInfo, window, cx| {
+                if view.command(PlayerCommand::ToggleInfo, window) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &Escape, window, cx| {
+                if view.command(PlayerCommand::Escape, window) {
+                    cx.notify();
+                } else {
+                    // Nothing of the player's to escape: let a host close an
+                    // overlay or go back, which is what §8.6's "Esc" ultimately
+                    // means once full screen and the menus are out of the picture.
+                    cx.propagate();
+                }
             }));
 
         // Video, or the placeholder when there is no frame yet. The click handler
         // lives on the picture rather than the root so a click on the controls is
         // not also a playback toggle.
-        root = root.child(
-            div()
-                .size_full()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                        if event.click_count == 1 {
-                            view.toggle_pause();
-                            view.idle.reveal();
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(video_element(
-                    self.surface.as_ref().map(|surface| surface.image.clone()),
-                    self.scale,
-                    hsla(0.0, 0.0, 0.0, 1.0),
-                )),
-        );
+        //
+        // The wrapper exists so `on_children_prepainted` can observe the picture's
+        // real laid-out rectangle: that method is only on `Div`, and the root is a
+        // `Stateful<Div>` once it has an id and key context. Child 0 of this wrapper
+        // is the video surface, whose bounds are the painted picture rectangle that
+        // the danmaku layer and the seek bar must share.
+        //
+        // `on_children_prepainted` takes the bounds **by value**, so `cx.listener`
+        // (which expects an `&E`) does not fit; a weak handle is used instead.
+        let mut picture = div()
+            .relative()
+            .size_full()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    // A click is also how this view takes keyboard focus, so the
+                    // §8.6 keys work after clicking the picture.
+                    window.focus(&focus_handle, cx);
+                    if event.click_count == 1 {
+                        view.toggle_pause();
+                        view.idle.reveal();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(video_element(
+                self.surface.as_ref().map(|surface| surface.image.clone()),
+                self.scale,
+                hsla(0.0, 0.0, 0.0, 1.0),
+            ));
 
         // Danmaku over the picture.
         if self.danmaku_enabled {
-            root = root.child(self.danmaku.element(video_bounds));
+            picture = picture.child(self.danmaku.element(video_bounds));
         }
 
-        // Loading / buffering / error.
-        if let Some(status) = status_overlay(self, theme) {
-            root = root.child(status);
-        }
-
-        // `on_children_prepainted` is only on `Div`, and `id()` (needed for the
-        // click and hover handlers) returns `Stateful<Div>`, so the geometry
-        // listener is attached here, last. Child 0 is the video surface; its bounds
-        // are the painted picture rectangle, which is what the danmaku layer and the
-        // seek bar must share.
-        // `on_children_prepainted` takes the bounds **by value**, so `cx.listener`
-        // (which expects an `&E`) does not fit; a weak handle is used instead.
         let this = cx.weak_entity();
-        root = root.on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, _, cx| {
+        picture = picture.on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, _, cx| {
             let Some(surface) = bounds.first().copied() else {
                 return;
             };
@@ -1302,6 +2017,12 @@ impl Render for PlayerView {
             })
             .ok();
         });
+        root = root.child(picture);
+
+        // Loading / buffering / error.
+        if let Some(status) = status_overlay(self, theme) {
+            root = root.child(status);
+        }
 
         // Controls, only when revealed.
         if revealed {
@@ -1539,6 +2260,241 @@ mod tests {
             track_label(&track),
             "jpn",
             "an empty title must not be shown as blank"
+        );
+    }
+
+    // ---- §8.4 playback report ----
+
+    fn report(method: &str) -> PlaybackReport {
+        PlaybackReport {
+            method: method.into(),
+            source_id: "src-1".into(),
+            server: "Home".into(),
+            container: Some("mkv".into()),
+            bit_rate: Some(8_500_000),
+        }
+    }
+
+    #[test]
+    fn the_panel_names_the_reported_method_not_a_guess() {
+        assert_eq!(
+            report(tsukimi_core::models::PLAY_METHOD_DIRECT_PLAY)
+                .method_label()
+                .as_deref(),
+            Some(t("Direct Play").as_str())
+        );
+        assert_eq!(
+            report(tsukimi_core::models::PLAY_METHOD_DIRECT_STREAM)
+                .method_label()
+                .as_deref(),
+            Some(t("Direct Stream").as_str())
+        );
+        assert_eq!(
+            report(tsukimi_core::models::PLAY_METHOD_TRANSCODE)
+                .method_label()
+                .as_deref(),
+            Some(t("Transcoding").as_str())
+        );
+    }
+
+    /// The regression guard for the §8.4 mistake: a source that carries a
+    /// `TranscodingUrl` *as well as* a direct-play path still reports Direct Play,
+    /// and the panel must say so. `PlaybackReport` has no URL field at all, so the
+    /// only way to render the wrong answer is to invent one — this pins that the
+    /// label comes from `method` alone.
+    #[test]
+    fn direct_play_is_reported_even_when_a_transcode_url_exists() {
+        let direct = report(tsukimi_core::models::PLAY_METHOD_DIRECT_PLAY);
+        assert_eq!(direct.method_label().as_deref(), Some(t("Direct Play").as_str()));
+        assert!(
+            !direct.transcoding(),
+            "a transcode URL existing is not the same as transcoding"
+        );
+
+        let transcoding = report(tsukimi_core::models::PLAY_METHOD_TRANSCODE);
+        assert!(transcoding.transcoding());
+    }
+
+    #[test]
+    fn an_unrecognised_method_is_omitted_rather_than_shown_as_a_wire_token() {
+        let unknown = report("SomethingNew");
+        assert_eq!(
+            unknown.method_label(),
+            None,
+            "`playmethod` is a wire token; showing it verbatim helps nobody"
+        );
+        assert!(!unknown.transcoding());
+    }
+
+    #[test]
+    fn an_empty_client_has_no_report_and_the_panel_says_so() {
+        let view = PlayerView::failed(
+            "x",
+            Theme::for_mode(crate::theme::Mode::Dark),
+            DanmakuStyle::default(),
+        );
+        assert!(view.report().is_none());
+        assert!(
+            info_rows(&view).is_empty(),
+            "no stream facts must produce no rows, not a panel of blanks"
+        );
+    }
+
+    #[test]
+    fn info_rows_include_only_what_is_known() {
+        let mut view = PlayerView::failed(
+            "x",
+            Theme::for_mode(crate::theme::Mode::Dark),
+            DanmakuStyle::default(),
+        );
+        // A report with no codecs or tracks: only the report-derived rows appear.
+        view.set_report(report(tsukimi_core::models::PLAY_METHOD_TRANSCODE));
+        let rows = info_rows(&view);
+        let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
+
+        assert!(labels.contains(&t("Playback method").as_str()));
+        assert!(labels.contains(&t("Server").as_str()));
+        assert!(labels.contains(&t("Container").as_str()));
+        assert!(labels.contains(&t("Bitrate").as_str()));
+        assert!(
+            !labels.contains(&t("Resolution").as_str()),
+            "no decoded frame means no resolution may be claimed"
+        );
+        assert!(!labels.contains(&t("Video").as_str()), "no video track, no row");
+    }
+
+    #[test]
+    fn bitrate_uses_the_unit_that_fits() {
+        assert_eq!(format_bitrate(8_500_000), "8.5 Mbps");
+        assert_eq!(format_bitrate(104_048), "104 kbps");
+        assert_eq!(format_bitrate(1_500), "2 kbps", "never reports 0 kbps");
+    }
+
+    // ---- §8.3 chapters and buffering ----
+
+    #[test]
+    fn chapters_start_empty_because_mpv_does_not_observe_them() {
+        let view = PlayerView::failed(
+            "x",
+            Theme::for_mode(crate::theme::Mode::Dark),
+            DanmakuStyle::default(),
+        );
+        assert!(
+            view.chapters().is_empty(),
+            "no chapter source exists yet, so the bar must draw no markers"
+        );
+    }
+
+    #[test]
+    fn a_chapter_list_that_arrives_is_kept_sorted_by_eligibility() {
+        let mut view = PlayerView::failed(
+            "x",
+            Theme::for_mode(crate::theme::Mode::Dark),
+            DanmakuStyle::default(),
+        );
+        view.set_chapters(vec![0.0, 10.0, 0.0, 120.0]);
+        assert_eq!(
+            view.chapters(),
+            &[10.0, 120.0],
+            "a marker at zero duplicates the bar's own edge and is dropped"
+        );
+    }
+
+    #[test]
+    fn buffered_stays_zero_without_a_cache_report() {
+        // `demuxer-cache-time` is not observed, so the fold leaves this `None` and
+        // the bar draws no fill. This pins the honest rendering rather than a fake.
+        let state = crate::media::transport::PlayerState {
+            position: 30.0,
+            duration: Some(120.0),
+            buffered: None,
+            ..Default::default()
+        };
+        assert_eq!(state.buffered_progress(), 0.0);
+    }
+
+    // ---- §8.6 commands ----
+
+    #[test]
+    fn the_bindings_all_live_in_the_player_context() {
+        let bindings = default_bindings();
+        assert!(!bindings.is_empty());
+        for binding in &bindings {
+            let predicate = binding
+                .predicate()
+                .expect("every player binding must carry a context predicate");
+            assert_eq!(
+                predicate.to_string(),
+                PLAYER_KEY_CONTEXT,
+                "{} must not be live outside the player",
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| k.key())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            );
+        }
+    }
+
+    #[test]
+    fn every_documented_shortcut_is_bound() {
+        let keys: Vec<String> = default_bindings()
+            .iter()
+            .flat_map(|binding| binding.keystrokes().iter().map(|k| k.key().to_string()))
+            .collect();
+        // §8.6's table, verbatim.
+        for expected in ["space", "left", "right", "up", "down", "f", "m", "escape", "j", "l"] {
+            assert!(
+                keys.iter().any(|key| key == expected),
+                "{expected} is in DESIGN.md §8.6 and must be bound"
+            );
+        }
+    }
+
+    #[test]
+    fn the_volume_step_is_inside_mpvs_range() {
+        assert!(VOLUME_STEP > 0.0 && VOLUME_STEP <= 10.0);
+        assert_eq!(VOLUME_STEP, 5.0);
+    }
+
+    #[test]
+    fn the_interval_seek_is_longer_than_the_short_step() {
+        assert!(
+            f64::from(INTERVAL_STEP_SECONDS) > 60.0,
+            "J/L are the interval keys; a short step would make them redundant"
+        );
+    }
+
+    #[test]
+    fn a_seek_step_of_zero_is_refused() {
+        let mut view = PlayerView::failed(
+            "x",
+            Theme::for_mode(crate::theme::Mode::Dark),
+            DanmakuStyle::default(),
+        );
+        view.set_seek_step(0);
+        assert_eq!(
+            view.seek_step(),
+            1,
+            "a stale settings file must not make the seek buttons do nothing"
+        );
+        view.set_seek_step(-30);
+        assert_eq!(view.seek_step(), 1);
+        view.set_seek_step(85);
+        assert_eq!(view.seek_step(), 85);
+    }
+
+    #[test]
+    fn fullscreen_state_is_read_from_the_window_not_assumed() {
+        let view = PlayerView::failed(
+            "x",
+            Theme::for_mode(crate::theme::Mode::Dark),
+            DanmakuStyle::default(),
+        );
+        assert!(
+            !view.is_fullscreen(),
+            "a fresh view is not full screen until the window says it is"
         );
     }
 

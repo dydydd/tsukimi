@@ -24,10 +24,153 @@ use gpui::{
     rgb,
     rgba,
 };
+use std::time::Duration;
 use tsukimi_core::settings::ThemeSettings;
 
 /// Default accent, kept from the GTK build.
 pub const DEFAULT_ACCENT: &str = "#3584e4";
+
+// ---------------------------------------------------------------------------
+// Layout, radius and motion constants
+// ---------------------------------------------------------------------------
+
+// These live beside the palette because both are "the design document, as
+// values": a view that needs a gap or a corner radius reads it from here rather
+// than writing a number that only matches DESIGN.md by accident.
+
+/// DESIGN.md §2.3 spacing scale, in logical pixels.
+///
+/// The scale is a 4 px grid; the tokens are the ones the document names, not a
+/// renumbering, so `SPACE_6` means 24 px in the document and in the code.
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_5: f32 = 20.0;
+pub const SPACE_6: f32 = 24.0;
+pub const SPACE_8: f32 = 32.0;
+pub const SPACE_10: f32 = 40.0;
+pub const SPACE_12: f32 = 48.0;
+pub const SPACE_16: f32 = 64.0;
+
+/// DESIGN.md §2.4 corner radii, in logical pixels.
+pub const RADIUS_SMALL_BUTTON: f32 = 8.0;
+pub const RADIUS_INPUT: f32 = 10.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_DIALOG: f32 = 16.0;
+pub const RADIUS_PANEL: f32 = 20.0;
+/// Pills are fully rounded: half of any sane height is smaller than 999, so the
+/// radius clips to a semicircle and the shape never has to be computed.
+pub const RADIUS_PILL: f32 = 999.0;
+
+/// DESIGN.md §10.1 motion durations.
+///
+/// Durations only. The curves live where they are used (`ease_out_quint` for
+/// entrances, a critically damped spring for hover), because the right curve
+/// depends on what is moving.
+pub const MOTION_HOVER: Duration = Duration::from_millis(120);
+pub const MOTION_BUTTON: Duration = Duration::from_millis(100);
+pub const MOTION_POPOVER: Duration = Duration::from_millis(160);
+pub const MOTION_DIALOG: Duration = Duration::from_millis(200);
+pub const MOTION_PAGE: Duration = Duration::from_millis(250);
+pub const MOTION_ARTWORK: Duration = Duration::from_millis(350);
+
+/// Width below which the shell switches to its compact navigation.
+///
+/// Derived from the bar's contents, not guessed: the brand (28 px), the server
+/// pill (160–220 px), five translated nav labels (≈360 px in English, ≈500 px
+/// once a long translation such as German is in place), the avatar and the
+/// settings button (2 × 32 px) and the gaps between them (≈64 px) total
+/// ~900–980 px. 1080 leaves the bar room to breathe above that worst case, so a
+/// wide translation does not push the overflow button off the edge.
+pub const BREAKPOINT_COMPACT: f32 = 1080.0;
+
+/// Width at or above which the bar also shows the signed-in user's name next
+/// to the avatar. The name is the first thing that can go when space is short:
+/// the avatar alone still opens the user menu.
+pub const BREAKPOINT_WIDE: f32 = 1320.0;
+
+/// Width below which a poster grid shows at most three columns.
+///
+/// DESIGN.md §3.3 asks for fewer columns rather than a scaled-down interface.
+/// This is the narrower of the two grid thresholds; the shell's compact
+/// breakpoint is the other. `views/grid.rs` decides the real column count and
+/// is expected to clamp it with [`poster_column_cap`].
+pub const BREAKPOINT_NARROW: f32 = 860.0;
+
+/// The most poster columns a grid should show at `available_width`.
+///
+/// A cap rather than a count: the grid already divides the width by a minimum
+/// card width, which is what keeps cards from being scaled down. This only
+/// bounds the result so a wide window does not become a wall of 14 posters and
+/// a narrow one does not show five postcards in a row.
+pub fn poster_column_cap(available_width: f32) -> usize {
+    if available_width < BREAKPOINT_NARROW {
+        3
+    } else if available_width < BREAKPOINT_COMPACT {
+        5
+    } else {
+        usize::MAX
+    }
+}
+
+/// The cinematic palette from `docs/design/DESIGN.md` §2.1.
+///
+/// Kept as a separate constant set rather than folded into [`Theme::dark`] so the
+/// design document and the code can be compared line by line. The redesign
+/// replaced a neutral-grey palette with these near-black surfaces, because a
+/// neutral grey competes with poster artwork while `#09090B` recedes behind it.
+pub mod tokens {
+    use gpui::{
+        Hsla,
+        rgb,
+        rgba,
+    };
+
+    /// Main application background.
+    pub const BACKGROUND: u32 = 0x09090b;
+    /// Secondary surfaces.
+    pub const BACKGROUND_SECONDARY: u32 = 0x111114;
+    /// Cards and panels.
+    pub const SURFACE: u32 = 0x18181b;
+    /// Dialogs and popovers.
+    pub const SURFACE_ELEVATED: u32 = 0x222226;
+    /// Hover states.
+    pub const SURFACE_HOVER: u32 = 0x2b2b30;
+    /// Active states.
+    pub const SURFACE_ACTIVE: u32 = 0x34343a;
+
+    /// Primary text.
+    pub const TEXT_PRIMARY: u32 = 0xfafafa;
+    /// Secondary text.
+    pub const TEXT_SECONDARY: u32 = 0xa1a1aa;
+    /// Supporting information.
+    pub const TEXT_TERTIARY: u32 = 0x71717a;
+    /// Disabled elements.
+    pub const TEXT_DISABLED: u32 = 0x52525b;
+
+    /// Primary interactive elements. Deliberately near-white, not a saturated
+    /// hue: the artwork supplies the colour in this design.
+    pub const ACCENT: u32 = 0xe5e5e5;
+    /// Hover emphasis.
+    pub const ACCENT_HOVER: u32 = 0xffffff;
+    /// Successful operations.
+    pub const SUCCESS: u32 = 0x22c55e;
+    /// Warnings.
+    pub const WARNING: u32 = 0xf59e0b;
+    /// Errors and destructive actions.
+    pub const DANGER: u32 = 0xef4444;
+
+    /// Convert a `0xRRGGBB` token to a colour.
+    pub fn color(value: u32) -> Hsla {
+        rgb(value).into()
+    }
+
+    /// A translucent white wash, for hover affordances over artwork.
+    pub fn wash(alpha: u8) -> Hsla {
+        rgba(0xffffff00 | u32::from(alpha)).into()
+    }
+}
 
 /// Families tried in order for the UI, before falling back to whatever the text
 /// system already has.
@@ -132,19 +275,35 @@ pub struct Theme {
 
     /// Page background, behind every panel.
     pub background: Hsla,
+    /// A recessed surface one step above `background`.
+    pub background_secondary: Hsla,
     /// Sidebar and other recessed panels.
     pub surface: Hsla,
+    /// Dialogs and popovers.
+    pub surface_elevated: Hsla,
+    /// Hover wash for rows and cards that are not over artwork.
+    pub surface_hover: Hsla,
+    /// Pressed or current-selection wash.
+    pub surface_active: Hsla,
     /// Cards, popovers and rows that sit above `surface`.
     pub surface_raised: Hsla,
 
     pub text: Hsla,
     pub text_muted: Hsla,
+    /// Supporting information below `text_muted`.
+    pub text_tertiary: Hsla,
+    /// Disabled labels and icons.
+    pub text_disabled: Hsla,
     pub border: Hsla,
 
     pub accent: Hsla,
+    /// Hover emphasis for `accent`.
+    pub accent_hover: Hsla,
     /// Readable foreground on top of `accent`.
     pub on_accent: Hsla,
 
+    pub success: Hsla,
+    pub warning: Hsla,
     /// Translucent wash for `on_hover` affordances.
     pub hover_overlay: Hsla,
     /// Translucent accent wash for the selected row or card.
@@ -153,6 +312,14 @@ pub struct Theme {
     pub danger: Hsla,
     /// Fill behind a poster that has not decoded yet.
     pub image_placeholder: Hsla,
+    /// Ambient shadow colour for floating panels.
+    ///
+    /// DESIGN.md §2.5: "soft ambient shadow" for dialogs, "minimal shadow" for
+    /// cards. One token covers both because the two differ only in the shadow's
+    /// geometry, not its colour. It is translucent black in either mode: a
+    /// shadow tinted lighter than the surface it falls on reads as a glow, not a
+    /// shadow, and the design forbids that ("avoid excessive glassmorphism").
+    pub shadow: Hsla,
 }
 
 /// A font family that is actually installed, chosen once at startup.
@@ -229,40 +396,74 @@ impl Theme {
     }
 
     fn dark() -> Self {
-        let accent: Hsla = rgb(0x3584e4).into();
+        use tokens as t;
+
+        // The design's accent is near-white, so `on_accent` has to be dark rather
+        // than white: a filled accent button carries dark text in this palette.
+        let accent = t::color(t::ACCENT);
+        let background = t::color(t::BACKGROUND);
         Self {
             mode: Mode::Dark,
-            background: rgb(0x1e1e1e).into(),
-            surface: rgb(0x262626).into(),
-            surface_raised: rgb(0x333333).into(),
-            text: rgb(0xf2f2f2).into(),
-            text_muted: rgb(0xa6a6a6).into(),
-            border: rgb(0x3a3a3a).into(),
+            background,
+            background_secondary: t::color(t::BACKGROUND_SECONDARY),
+            surface: t::color(t::SURFACE),
+            surface_elevated: t::color(t::SURFACE_ELEVATED),
+            surface_hover: t::color(t::SURFACE_HOVER),
+            surface_active: t::color(t::SURFACE_ACTIVE),
+            surface_raised: t::color(t::SURFACE_ELEVATED),
+            text: t::color(t::TEXT_PRIMARY),
+            text_muted: t::color(t::TEXT_SECONDARY),
+            text_tertiary: t::color(t::TEXT_TERTIARY),
+            text_disabled: t::color(t::TEXT_DISABLED),
+            border: t::wash(0x14),
             accent,
-            on_accent: rgb(0xffffff).into(),
-            hover_overlay: rgba(0xffffff14).into(),
-            selected_overlay: accent.opacity(0.28),
-            danger: rgb(0xff7b72).into(),
-            image_placeholder: rgb(0x3a3a3c).into(),
+            accent_hover: t::color(t::ACCENT_HOVER),
+            on_accent: t::color(t::BACKGROUND),
+            success: t::color(t::SUCCESS),
+            warning: t::color(t::WARNING),
+            hover_overlay: t::wash(0x14),
+            // Selection is a neutral lift, not a coloured wash: the accent here is
+            // white, and a white overlay at low alpha is the "selected" signal.
+            selected_overlay: t::wash(0x24),
+            danger: t::color(t::DANGER),
+            image_placeholder: t::color(t::SURFACE_HOVER),
+            // Heavier than `surface` in dark mode: the ambient shadow is the only
+            // cue that a floating bar sits above the page.
+            shadow: rgba(0x00000066).into(),
         }
     }
 
     fn light() -> Self {
-        let accent: Hsla = rgb(0x3584e4).into();
+        // Light mode is a second-class citizen by design ("dark-first"), but it
+        // must remain legible: the same token roles, inverted.
+        let accent: Hsla = rgb(0x18181b).into();
         Self {
             mode: Mode::Light,
             background: rgb(0xfafafa).into(),
-            surface: rgb(0xf2f2f4).into(),
+            background_secondary: rgb(0xf4f4f5).into(),
+            surface: rgb(0xffffff).into(),
+            surface_elevated: rgb(0xffffff).into(),
+            surface_hover: rgb(0xebebed).into(),
+            surface_active: rgb(0xdedee1).into(),
             surface_raised: rgb(0xffffff).into(),
-            text: rgb(0x1a1a1a).into(),
-            text_muted: rgb(0x6a6a6a).into(),
-            border: rgb(0xd8d8d8).into(),
+            text: rgb(0x18181b).into(),
+            text_muted: rgb(0x52525b).into(),
+            text_tertiary: rgb(0x71717a).into(),
+            text_disabled: rgb(0xa1a1aa).into(),
+            border: rgba(0x00000014).into(),
             accent,
+            accent_hover: rgb(0x000000).into(),
             on_accent: rgb(0xffffff).into(),
+            success: rgb(0x16a34a).into(),
+            warning: rgb(0xd97706).into(),
             hover_overlay: rgba(0x0000000f).into(),
-            selected_overlay: accent.opacity(0.18),
-            danger: rgb(0xc01c28).into(),
-            image_placeholder: rgb(0xdcdcde).into(),
+            selected_overlay: rgba(0x0000001f).into(),
+            danger: rgb(0xdc2626).into(),
+            image_placeholder: rgb(0xe4e4e7).into(),
+            // Lighter than the dark-mode shadow, because a white page needs less
+            // contrast to read the same depth and a heavy shadow on white looks
+            // like dirt around the edges.
+            shadow: rgba(0x00000026).into(),
         }
     }
 
@@ -347,8 +548,31 @@ mod tests {
             (dark.surface, light.surface),
             (dark.surface_raised, light.surface_raised),
             (dark.text, light.text),
+            (dark.shadow, light.shadow),
         ] {
             assert_ne!(left, right);
         }
+    }
+
+    /// The column cap must narrow monotonically with the width, and must never
+    /// return zero: a zero-column grid renders an empty page at the size the cap
+    /// is most needed.
+    #[test]
+    fn poster_columns_narrow_with_the_window() {
+        assert_eq!(poster_column_cap(600.0), 3);
+        assert_eq!(poster_column_cap(BREAKPOINT_NARROW - 1.0), 3);
+        assert_eq!(poster_column_cap(BREAKPOINT_NARROW), 5);
+        assert_eq!(poster_column_cap(BREAKPOINT_COMPACT - 1.0), 5);
+        // Unbounded at desktop widths: the grid's own minimum card width decides.
+        assert!(poster_column_cap(BREAKPOINT_COMPACT) > 5);
+        assert!(poster_column_cap(0.0) >= 1);
+    }
+
+    /// The breakpoints have to be ordered, or the cap's `else if` chain would
+    /// make a narrow window wider than a compact one.
+    #[test]
+    fn breakpoints_are_ordered() {
+        assert!(BREAKPOINT_NARROW < BREAKPOINT_COMPACT);
+        assert!(BREAKPOINT_COMPACT < BREAKPOINT_WIDE);
     }
 }

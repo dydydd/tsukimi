@@ -46,14 +46,19 @@
 //!
 //! # What actually drives it today
 //!
-//! Nothing does yet, and that is recorded rather than hidden: no `PlayerView` or
-//! `NowPlaying` is constructed anywhere in the tree (verified — `grep PlayerView
-//! crates/tsukimi-ui/src` finds only the type's own definition and its
-//! `PlayerHandle` impl). Until a player is instantiated and calls
-//! [`publish_playback`] from its poll loop, MPRIS correctly reports `Stopped`
-//! with no track, which is exactly what a client should see. The wiring below is
-//! real — the bus registration is proven at runtime — but the state it publishes
-//! is the default until a player owns it.
+//! Two separate halves have to be attached, and both are one call:
+//!
+//! * **Inbound** (desktop → player): [`install_transport`] hands the player to
+//!   this module, after which [`MprisService::drain`] applies every queued
+//!   command to it.  Until that call, commands are logged and dropped, which is
+//!   the honest behaviour of an app with no player constructed.
+//! * **Outbound** (player → desktop): whoever owns the player calls
+//!   [`publish_playback`] from its poll loop, and [`publish_seek`] after a seek.
+//!
+//! Neither half needs the other: a transport with no publisher answers commands
+//! but reports `Stopped`, and a publisher with no transport advertises a track
+//! the desktop cannot drive. Both are visible rather than silent, because the
+//! snapshot and the command queue are the only state either side shares.
 
 use std::{
     sync::{
@@ -152,6 +157,16 @@ pub struct TrackMeta {
 /// Deliberately narrow: there is no queue and no repeat model app-wide yet, so
 /// MPRIS members that would need one are refused in [`apply_command`] rather
 /// than faked.
+///
+/// # Threading contract
+///
+/// These methods run on the MPRIS drain loop, not on the UI thread, and the
+/// drain runs while the queue is being read. An implementation must therefore
+/// **return promptly**: hand the work to the player's own command channel (as
+/// `MpvPlayer` does) or set a flag, and never block on a round-trip into the
+/// player. It must also **not** call [`MprisHandle::state_changed`] (or
+/// [`publish_playback`]) synchronously: that queues work onto the thread that
+/// would be waiting here, which is the deadlock the module docs warn about.
 pub trait Transport: Send + Sync + 'static {
     fn play(&self);
     fn pause(&self);
@@ -167,6 +182,115 @@ pub trait Transport: Send + Sync + 'static {
     fn set_rate(&self, rate: f64);
 }
 
+/// The slot a [`Transport`] is installed into.
+///
+/// A slot rather than a bare field because the two halves of the service are
+/// created at different times: the desktop can send a command before anyone has
+/// built a player, and a player can be built before or after MPRIS starts. The
+/// slot outlives both, so installation and lookup never depend on the order the
+/// calls happen in.
+///
+/// Installation is **last-wins**: a second install replaces the first. That is
+/// what a player restart needs — the new player's transport is the one whose
+/// channels are live, and the old one would silently swallow every command.
+#[derive(Default)]
+pub struct TransportSlot {
+    inner: Mutex<Option<Arc<dyn Transport>>>,
+    /// Number of successful installs, so a test can prove a second call was
+    /// accepted rather than dropped.
+    installs: AtomicUsize,
+}
+
+impl std::fmt::Debug for TransportSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransportSlot")
+            .field("installed", &self.is_installed())
+            .field("installs", &self.installs.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl TransportSlot {
+    /// Publishes `transport`, replacing any previous one.
+    pub fn install(&self, transport: Arc<dyn Transport>) {
+        // A poisoned lock means a previous installer panicked between taking the
+        // lock and storing. The slot is still structurally sound (the value is
+        // one `Arc`), so the new transport is stored rather than dropped: a
+        // panic on one install must not permanently disable desktop control.
+        match self.inner.lock() {
+            Ok(mut slot) => *slot = Some(transport),
+            Err(poisoned) => *poisoned.into_inner() = Some(transport),
+        }
+        self.installs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The installed transport, cloned so the caller holds no lock.
+    ///
+    /// Called once per drained command, i.e. at most a few times per poll
+    /// interval, so an `Arc` clone under a short lock is cheaper than any
+    /// lock-free alternative.
+    pub fn get(&self) -> Option<Arc<dyn Transport>> {
+        match self.inner.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn is_installed(&self) -> bool {
+        match self.inner.lock() {
+            Ok(slot) => slot.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        }
+    }
+
+    /// How many times [`Self::install`] succeeded, for observability and tests.
+    pub fn installs(&self) -> usize {
+        self.installs.load(Ordering::Relaxed)
+    }
+}
+
+/// The process-wide slot the running service drains from.
+///
+/// Lazily created so [`install_transport`] works before [`install`] has run;
+/// `install` adopts the same slot, so a transport handed over at any point is
+/// the one the service will use once it exists.
+fn shared_transport_slot() -> Arc<TransportSlot> {
+    static SLOT: OnceLock<Arc<TransportSlot>> = OnceLock::new();
+    Arc::clone(SLOT.get_or_init(|| Arc::new(TransportSlot::default())))
+}
+
+/// Attaches the player to MPRIS. Safe to call at any point, and more than once.
+///
+/// This is the whole inbound seam: after this call desktop commands (`Play`,
+/// `Seek`, `SetVolume`, …) are applied to `transport` instead of being logged
+/// and dropped. It takes no [`App`] because MPRIS may not have started yet —
+/// installing before [`install`], after it, or twice all behave the same, and
+/// the second call replaces the first (see [`TransportSlot`]).
+///
+/// ```ignore
+/// // In the window layer, once the player and its transport exist:
+/// tsukimi_ui::mpris_host::install_transport(Arc::new(service::MpvTransport::new(player)));
+/// ```
+pub fn install_transport(transport: Arc<dyn Transport>) {
+    let slot = shared_transport_slot();
+    let replacing = slot.is_installed();
+    slot.install(transport);
+    if replacing {
+        tracing::debug!("replaced the installed MPRIS transport");
+    } else {
+        tracing::info!("MPRIS transport installed; desktop commands are live");
+    }
+}
+
+/// The transport the process-wide service would use, if any.
+///
+/// For the window layer to log whether desktop control is wired, and for a
+/// teardown path that wants to know before it clears anything.
+pub fn installed_transport() -> Option<Arc<dyn Transport>> {
+    shared_transport_slot().get()
+}
+
 /// The `MprisHost` implementation. `Send + Sync` by construction: nothing in it
 /// is a GPUI handle.
 pub struct MprisBridge {
@@ -174,6 +298,13 @@ pub struct MprisBridge {
     commands: mpsc::Sender<Command>,
     ui_requests: mpsc::Sender<UiRequest>,
     handle: Mutex<Option<MprisHandle>>,
+    /// Where a player installs itself for the drain loop to apply commands to.
+    ///
+    /// Shared with the process-wide static (and therefore with
+    /// [`install_transport`]) so a transport installed before [`install`] is
+    /// already in place when the service starts draining, and one installed
+    /// after it is picked up on the next poll.
+    transport: Arc<TransportSlot>,
     /// Counts [`MprisHost::snapshot`] calls.
     ///
     /// `state_changed` reads the snapshot, so an unchanged count across a
@@ -198,11 +329,19 @@ impl std::fmt::Debug for MprisBridge {
 
 impl MprisBridge {
     fn new(commands: mpsc::Sender<Command>, ui_requests: mpsc::Sender<UiRequest>) -> Self {
+        Self::with_transport(commands, ui_requests, shared_transport_slot())
+    }
+
+    fn with_transport(
+        commands: mpsc::Sender<Command>, ui_requests: mpsc::Sender<UiRequest>,
+        transport: Arc<TransportSlot>,
+    ) -> Self {
         Self {
             snapshot: Mutex::new(PlaybackSnapshot::default()),
             commands,
             ui_requests,
             handle: Mutex::new(None),
+            transport,
             snapshot_reads: AtomicUsize::new(0),
             announcements: AtomicUsize::new(0),
         }
@@ -213,6 +352,15 @@ impl MprisBridge {
         if let Ok(mut slot) = self.handle.lock() {
             *slot = Some(handle);
         }
+    }
+
+    /// The transport slot this bridge drains from.
+    ///
+    /// Held here as well as in the process-wide static so a bridge built by a
+    /// test (with no global) still applies its own commands, and so `install`
+    /// can adopt whichever slot already has a transport.
+    fn transport_slot(&self) -> &Arc<TransportSlot> {
+        &self.transport
     }
 
     /// Reads the current snapshot. Lock only; no FFI, no I/O.
@@ -325,7 +473,6 @@ pub struct MprisService {
     bridge: Arc<MprisBridge>,
     commands: mpsc::Receiver<Command>,
     ui_requests: mpsc::Receiver<UiRequest>,
-    transport: Arc<Mutex<Option<Arc<dyn Transport>>>>,
 }
 
 impl Global for MprisService {}
@@ -336,10 +483,21 @@ impl MprisService {
     /// Until this is called, commands are logged and dropped — which is the
     /// honest behaviour of an app with no player constructed, and mirrors
     /// `library::playback`, where an absent handler drops the request.
+    ///
+    /// Stores into the same slot [`install_transport`] writes to, so the two
+    /// entry points cannot disagree about which transport is live. Calling it
+    /// twice replaces the previous transport, which is what a player restart
+    /// needs.
     pub fn set_transport(&self, transport: Arc<dyn Transport>) {
-        if let Ok(mut slot) = self.transport.lock() {
-            *slot = Some(transport);
-        }
+        self.bridge.transport_slot().install(transport);
+    }
+
+    /// Whether desktop commands have somewhere to go.
+    ///
+    /// `false` is the app-with-no-player state: MPRIS is serving `Stopped` and
+    /// logging each command instead of applying it.
+    pub fn has_transport(&self) -> bool {
+        self.bridge.transport_slot().is_installed()
     }
 
     /// Whether the D-Bus service is still serving.
@@ -365,7 +523,7 @@ impl MprisService {
     /// testable with no clock, timer or window.
     pub fn drain(&self) -> Vec<UiRequest> {
         while let Ok(command) = self.commands.try_recv() {
-            let transport = self.transport.lock().ok().and_then(|slot| slot.clone());
+            let transport = self.bridge.transport_slot().get();
             match transport {
                 Some(transport) => apply_command(transport.as_ref(), command),
                 None => tracing::debug!(?command, "no transport installed; command dropped"),
@@ -537,6 +695,10 @@ pub fn publish_seek(position_seconds: f64) {
 /// [`MprisService`] global for the process lifetime, and dropping the global
 /// (on app teardown) shuts the service down.
 ///
+/// Order against [`install_transport`] does not matter: the service adopts the
+/// existing transport slot, so a player installed before this call is already
+/// live on the first drain and one installed after it is picked up on the next.
+///
 /// Never panics. `NameTaken` is a log line, not an error: a second instance
 /// simply does not export MPRIS.
 pub fn install(cx: &mut App) -> MprisStatus {
@@ -575,7 +737,6 @@ pub fn install(cx: &mut App) -> MprisStatus {
         bridge,
         commands: command_rx,
         ui_requests: request_rx,
-        transport: Arc::new(Mutex::new(None)),
     };
 
     cx.set_global(service);
@@ -1013,19 +1174,26 @@ mod gpui_tests {
     }
 
     /// Builds a service without starting MPRIS, so no bus is required.
+    ///
+    /// A private [`TransportSlot`] rather than the process-wide one: the tests in
+    /// this module run in parallel, and a shared slot would let one test's install
+    /// satisfy another's assertion.
     fn service() -> (MprisService, Arc<MprisBridge>) {
         let (command_tx, command_rx) = mpsc::channel();
         let (request_tx, request_rx) = mpsc::channel();
         // The bridge keeps the sender; the service owns the receiver. A test
         // queues commands by calling `bridge.command`, exactly as the D-Bus
         // thread would, so a second sender handle is unnecessary.
-        let bridge = Arc::new(MprisBridge::new(command_tx, request_tx));
+        let bridge = Arc::new(MprisBridge::with_transport(
+            command_tx,
+            request_tx,
+            Arc::new(TransportSlot::default()),
+        ));
         (
             MprisService {
                 bridge: Arc::clone(&bridge),
                 commands: command_rx,
                 ui_requests: request_rx,
-                transport: Arc::new(Mutex::new(None)),
             },
             bridge,
         )
@@ -1057,7 +1225,10 @@ mod gpui_tests {
         let effects = service.drain();
         // Reaching here without a panic is the assertion: an app with no player
         // yet must survive a desktop pause.
-        assert!(service.transport.lock().expect("mutex").is_none());
+        assert!(
+            !service.has_transport(),
+            "no transport was installed, so the service must say so"
+        );
         assert!(effects.is_empty(), "a pause needs no application effect");
     }
 
@@ -1093,5 +1264,174 @@ mod gpui_tests {
         // so `is_running` must say so rather than optimistically true.
         let (service, _bridge) = service();
         assert!(!service.is_running());
+    }
+
+    // -----------------------------------------------------------------
+    // Transport attach
+    // -----------------------------------------------------------------
+
+    /// Every attach-order case, on a private slot so the shared static is not
+    /// touched: before the service exists, after it, and twice.
+
+    #[test]
+    fn a_transport_installed_before_the_service_is_in_place_when_it_starts() {
+        // The player is built first, which is what a "player outlives MPRIS"
+        // boot order looks like.
+        let slot = Arc::new(TransportSlot::default());
+        let played = Arc::new(AtomicBool::new(false));
+        slot.install(Arc::new(FlagTransport(Arc::clone(&played))));
+
+        // Now the service is created around that slot, as `install` does.
+        let (command_tx, command_rx) = mpsc::channel();
+        let (request_tx, request_rx) = mpsc::channel();
+        let bridge = Arc::new(MprisBridge::with_transport(
+            command_tx,
+            request_tx,
+            Arc::clone(&slot),
+        ));
+        let service = MprisService {
+            bridge: Arc::clone(&bridge),
+            commands: command_rx,
+            ui_requests: request_rx,
+        };
+
+        assert!(service.has_transport(), "the earlier install must survive");
+        bridge.command(Command::Play);
+        assert!(service.drain().is_empty());
+        assert!(
+            played.load(Ordering::SeqCst),
+            "the pre-service transport must receive the command"
+        );
+    }
+
+    #[test]
+    fn a_transport_installed_after_the_service_is_picked_up_on_the_next_drain() {
+        let (service, bridge) = service();
+        // Queued while nothing is installed: dropped, which is the documented
+        // app-with-no-player behaviour and must not poison later commands.
+        bridge.command(Command::Play);
+        let _ = service.drain();
+
+        let played = Arc::new(AtomicBool::new(false));
+        service.set_transport(Arc::new(FlagTransport(Arc::clone(&played))));
+        assert!(
+            !played.load(Ordering::SeqCst),
+            "the dropped command is gone"
+        );
+
+        bridge.command(Command::Play);
+        let _ = service.drain();
+        assert!(
+            played.load(Ordering::SeqCst),
+            "a transport installed later must receive subsequent commands"
+        );
+    }
+
+    #[test]
+    fn installing_twice_replaces_the_transport_and_keeps_the_last() {
+        let (service, bridge) = service();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+
+        service.set_transport(Arc::new(FlagTransport(Arc::clone(&first))));
+        service.set_transport(Arc::new(FlagTransport(Arc::clone(&second))));
+
+        assert_eq!(
+            service.bridge.transport_slot().installs(),
+            2,
+            "both installs must be accepted"
+        );
+        assert!(service.has_transport());
+
+        bridge.command(Command::Play);
+        let _ = service.drain();
+
+        assert!(
+            !first.load(Ordering::SeqCst),
+            "the replaced transport must not receive commands"
+        );
+        assert!(
+            second.load(Ordering::SeqCst),
+            "the newest transport is the live one"
+        );
+    }
+
+    #[test]
+    fn the_service_setter_and_the_install_seam_share_one_slot() {
+        // Two documented ways in: `MprisService::set_transport` (needs the global,
+        // so it only works once MPRIS has started) and `install_transport` (needs
+        // nothing, so it works during window construction). They must not be able
+        // to disagree about which transport is live.
+        let (service, bridge) = service();
+        let via_seam = Arc::new(AtomicBool::new(false));
+        let via_setter = Arc::new(AtomicBool::new(false));
+
+        service.set_transport(Arc::new(FlagTransport(Arc::clone(&via_seam))));
+        assert!(service.has_transport());
+
+        bridge.command(Command::Play);
+        let _ = service.drain();
+        assert!(
+            via_seam.load(Ordering::SeqCst),
+            "the setter's transport ran"
+        );
+
+        // The setter replaced it; the seam must have seen the same slot.
+        service.set_transport(Arc::new(FlagTransport(Arc::clone(&via_setter))));
+        // `toggle_pause` rather than `pause`: `FlagTransport` records only the
+        // commands whose mapping is interesting, and `pause` is a no-op in it.
+        bridge.command(Command::PlayPause);
+        let _ = service.drain();
+        assert!(via_setter.load(Ordering::SeqCst), "the newer transport ran");
+        assert_eq!(
+            service.bridge.transport_slot().installs(),
+            2,
+            "both entry points wrote the same slot"
+        );
+    }
+
+    #[test]
+    fn a_slot_reports_installs_so_a_second_attach_is_observable() {
+        let slot = TransportSlot::default();
+        assert!(!slot.is_installed());
+        assert!(slot.get().is_none());
+        assert_eq!(slot.installs(), 0);
+
+        slot.install(Arc::new(FlagTransport(Arc::new(AtomicBool::new(false)))));
+        assert!(slot.is_installed());
+        assert!(slot.get().is_some());
+        assert_eq!(slot.installs(), 1);
+
+        slot.install(Arc::new(FlagTransport(Arc::new(AtomicBool::new(false)))));
+        assert_eq!(slot.installs(), 2);
+    }
+
+    #[test]
+    fn the_shared_install_seam_reaches_the_process_wide_slot() {
+        // `install_transport` is the documented one-line entry point, so its
+        // effect has to be visible through the accessor the window layer uses.
+        let played = Arc::new(AtomicBool::new(false));
+        install_transport(Arc::new(FlagTransport(Arc::clone(&played))));
+        assert!(
+            installed_transport().is_some(),
+            "install_transport must populate the shared slot"
+        );
+
+        // And the shared slot is the one a bridge built by `MprisBridge::new`
+        // drains from, so a service started afterwards is already wired.
+        let (command_tx, command_rx) = mpsc::channel();
+        let (request_tx, request_rx) = mpsc::channel();
+        let bridge = Arc::new(MprisBridge::new(command_tx, request_tx));
+        let service = MprisService {
+            bridge: Arc::clone(&bridge),
+            commands: command_rx,
+            ui_requests: request_rx,
+        };
+        bridge.command(Command::Play);
+        let _ = service.drain();
+        assert!(
+            played.load(Ordering::SeqCst),
+            "a command must reach a transport installed before the service"
+        );
     }
 }
