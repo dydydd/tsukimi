@@ -1,70 +1,74 @@
-//! Application settings that are not scoped to an account.
+//! The preferences window, laid out like the GTK build's `account_settings.ui`.
 //!
-//! The GTK build put these in the `account_settings` dialog's `AdwPreferencesPage`s,
-//! bound field by field to GSettings. Here every section is a block of rows written
-//! through [`SettingsHandle`], which is observable, so the player, the grids, the
-//! window and this screen all read one value and a write here reaches them.
+//! The GTK build opened an `AdwPreferencesWindow`: a sidebar of pages
+//! (`General`, `Account`, `Media`), each a stack of `AdwPreferencesGroup`s, each
+//! group a *boxed list* of `AdwActionRow`s — title and subtitle on the left,
+//! control on the right, one hairline between rows, one rounded card per group.
+//! This screen reproduces that structure with GPUI elements: the same pages, the
+//! same groups in the same order, the same row shapes (switch row, combo row,
+//! spin row, toggle group, action row) and the same wording, so a user who knew
+//! the GTK application finds every control where it was.
 //!
 //! # What is editable, and what is not
 //!
-//! 65 of the schema's 77 keys are editable. The twelve that are not, and why:
+//! Every schema key the GTK window offered a control for still has one, plus the
+//! keys this build added (subtitles, danmaku, video tuning, library sorting).
+//! The keys deliberately left out are the ones a control could not honestly
+//! drive:
 //!
-//! * `window.width`, `window.height`, `is-maximized`, `is-fullscreen` — the window
-//!   layer writes these from the real window state on resize and close. A control
-//!   would offer a number the next resize silently overwrites.
-//! * `window.is_force_window` — no code in the new tree reads it, so a switch would
-//!   be a control that looks like it works and does nothing.
-//! * `video.use_external_config`, `video.config_path` — `tsukimi-mpv` does not load
-//!   an external mpv configuration yet. Same problem: a control with no effect.
-//! * `playback.use_mpv` — "which engine should play". The migration removed the
-//!   choice.
-//! * `network.ytdl` — marked deprecated in the schema and read by nothing.
+//! * `window.width`, `window.height`, `is-maximized`, `is-fullscreen` — written
+//!   by the window layer from the real window state.
+//! * `window.is_force_window` — read by nothing in this tree.
+//! * `video.use_external_config`, `video.config_path` — `tsukimi-mpv` does not
+//!   load an external mpv configuration yet.
+//! * `playback.use_mpv` — the migration removed the engine choice.
+//! * `network.ytdl` — deprecated, read by nothing.
 //! * `danmaku.cache_map` — a cache document, not a preference.
-//! * `account.device_uuid`, `account.accounts` — identity and the account list.
-//!   Both are owned by [`super::accounts`] and [`super::super::data::Session`].
+//! * `account.device_uuid`, `account.accounts` — identity and the account list,
+//!   owned by [`super::accounts`] and [`super::super::data::Session`].
 //!
-//! # Control styles
+//! # Row shapes
 //!
-//! * **Enumerated values** are a row of chips. The element id is built from the
-//!   option key, never from the translated label, so ids are stable across
-//!   locales. A stored value this build does not know (an `Unrecognized` variant
-//!   from a hand-edited file) leaves no chip selected *and* says so, rather than
-//!   looking like a choice that was never made.
-//! * **Numbers** are a `−` value `+` stepper. One click is one settings write, the
-//!   step is chosen per row so the whole range is a reachable number of clicks, and
-//!   the displayed unit can be scaled (`0.0..=1.0` opacity shows as a percentage)
-//!   without changing what is stored.
-//! * **Free-form values** (accent colour, background path, subtitle font and
-//!   colours, proxy, the version-descriptor list) are single-line [`TextInput`]s
-//!   that commit on Enter, which is the pattern the server forms in
-//!   [`super::accounts`] already use. The value is never written back into the
-//!   field from settings, so a repaint cannot fight the user mid-edit.
+//! * **Switch row** — title left, a switch right; the whole row is the label, the
+//!   switch is the control, as `AdwSwitchRow`.
+//! * **Combo row** — shows the selected value and a chevron; pressing it opens
+//!   the list of choices below the row. `AdwComboRow` opened a popover; the list
+//!   is drawn in place because GPUI's anchored popup layer positions against the
+//!   window, not the widget, and a menu in the window corner is worse than one
+//!   under its row.
+//! * **Radio rows** — the GPU-context group: one row per renderer, a check mark
+//!   at the left of the title, exactly as the `GtkCheckButton` rows were built.
+//! * **Spin row** — `−` value `+`. One click is one settings write; the step is
+//!   per row so the whole range is a reachable number of clicks.
+//! * **Toggle group** — a segmented pair, as `AdwToggleGroup`: Text Display and
+//!   Card Style.
+//! * **Action row** — a clickable row with an optional suffix button: the
+//!   background picture, the preferred-version subpage, and the disabled cache
+//!   row.
 //!
-//! # Theme changes apply on the next launch
+//! Element ids come from a row's key, never from a translated label, so ids are
+//! stable across locales.
 //!
-//! `theme.mode`, `accent_color` and `use_custom_accent_color` are stored like every
-//! other key, but the palette is resolved once in `window.rs` when the window opens
-//! and that view does not watch the settings handle. Writing the global from here
-//! would repaint this screen and nothing else, which looks more broken than waiting.
-//! The Appearance caption says so.
+//! # Theme changes apply immediately
 //!
-//! # Accounts
-//!
-//! [`AppSettingsView::with_nav`] links this screen to the server screens. Without a
-//! [`Nav`] the Accounts section still reports the saved-account count but cannot
-//! navigate: the route table constructs every view from a branch that passes only
-//! what that branch needs, so `AppSettingsView::new` takes the handle and the nav is
-//! attached by the caller.
+//! `theme.mode`, `accent_color` and `use_custom_accent_color` are stored like any
+//! other key. `window.rs` watches the settings handle, re-resolves the palette and
+//! installs it as the `Theme` global; views subscribe to that global and repaint.
+//! `window.client_side_decorations` is the exception: decorations are chosen when
+//! the window is created, so that switch applies on the next launch.
 
 use std::collections::BTreeMap;
 
 use gpui::{
     AnyElement,
     Context,
+    Div,
     Entity,
+    FontWeight,
     IntoElement,
     Render,
     Rgba,
+    ScrollHandle,
     SharedString,
     Window,
     div,
@@ -72,6 +76,10 @@ use gpui::{
     px,
 };
 
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use tokio::sync::watch;
 
 use tsukimi_core::settings::{
@@ -94,23 +102,37 @@ use super::super::{
     nav::Nav,
     router::Route,
     text_input::{
-        self,
+        Cancelled,
+        Changed,
         Submitted,
         TextInput,
     },
     widgets,
 };
-use crate::theme::Theme;
+use crate::theme::{
+    PAGE_GUTTER,
+    SPACE_2,
+    SPACE_3,
+    SPACE_6,
+    Theme,
+};
 use tsukimi_platform::i18n::{
     t,
-    t_fmt,
     tn,
 };
 
-/// Width of a settings row, and of the column the sections stack in.
-const ROW_WIDTH: f32 = 560.0;
 /// Width of a text field, which the font and colour values fit comfortably.
-const FIELD_WIDTH: f32 = 360.0;
+const FIELD_WIDTH: f32 = 320.0;
+/// Height of one row in a boxed list, as `AdwActionRow` measures.
+const ROW_MIN_HEIGHT: f32 = 48.0;
+/// Radius of the card that holds a group's rows.
+const GROUP_RADIUS: f32 = 12.0;
+/// Width of the modal preferences surface used by the GTK window.
+const DIALOG_WIDTH: f32 = 640.0;
+/// Height of the GTK preferences window in the reference layout.
+const DIALOG_HEIGHT: f32 = 576.0;
+/// Widest the group column may get; `AdwClamp` bounded the preferences the same way.
+const GROUP_MAX_WIDTH: f32 = 620.0;
 
 // Text-field keys: stable element ids and the discriminant [`AppSettingsView::commit_text`]
 // matches on. None is translated, and none is derived from a label.
@@ -120,7 +142,6 @@ const TEXT_SUBTITLE_FONT: &str = "subtitle-font";
 const TEXT_SUBTITLE_TEXT_COLOR: &str = "subtitle-text-color";
 const TEXT_SUBTITLE_BORDER_COLOR: &str = "subtitle-border-color";
 const TEXT_SUBTITLE_BACKGROUND_COLOR: &str = "subtitle-background-color";
-const TEXT_VERSION_DESCRIPTORS: &str = "version-descriptors";
 const TEXT_PROXY: &str = "proxy";
 const TEXT_PREFERRED_SERVER: &str = "preferred-server";
 
@@ -164,6 +185,17 @@ fn hwdec_options() -> Vec<(&'static str, String, Hwdec)> {
         ("auto-safe", t("Auto (Safety)"), Hwdec::AutoSafe),
         ("vaapi", t("VAAPI"), Hwdec::Vaapi),
     ]
+}
+
+/// The write the hardware-decoding row performs.
+///
+/// Any edit -- including the edit that selects "None" -- is the user's own
+/// choice, which is what separates it from the schema's old default `No`; see
+/// [`tsukimi_core::settings::VideoSettings::effective_hwdec`]. Kept as a named
+/// function so the test can exercise the same write the row makes.
+fn set_hwdec(settings: &mut Settings, value: Hwdec) {
+    settings.video.hwdec = value;
+    settings.video.hwdec_configured = true;
 }
 
 fn renderer_options() -> Vec<(&'static str, String, Renderer)> {
@@ -220,7 +252,7 @@ fn audio_channel_options() -> Vec<(&'static str, String, AudioChannel)> {
 /// schema types both as the same four values.
 fn language_options() -> Vec<(&'static str, String, PreferredLanguage)> {
     vec![
-        ("none", t("No preference"), PreferredLanguage::None),
+        ("none", t("Default"), PreferredLanguage::None),
         ("english", t("English"), PreferredLanguage::English),
         ("chinese", t("Chinese"), PreferredLanguage::Chinese),
         ("japanese", t("Japanese"), PreferredLanguage::Japanese),
@@ -341,7 +373,10 @@ fn danmaku_intensity_options() -> Vec<(&'static str, String, f64)> {
 /// call signature readable.
 struct ChoiceRow<'a, T> {
     label: &'a str,
-    key: &'a str,
+    /// The second line, as `AdwActionRow`'s subtitle.
+    subtitle: Option<&'a str>,
+    /// A locale-independent identifier, and the base of the row's element ids.
+    key: &'static str,
     options: &'a [(&'a str, String, T)],
 }
 
@@ -352,7 +387,9 @@ struct ChoiceRow<'a, T> {
 /// without changing what is stored.
 struct NumberRow<'a> {
     label: &'a str,
-    key: &'a str,
+    /// The second line, as `AdwActionRow`'s subtitle.
+    subtitle: Option<&'a str>,
+    key: &'static str,
     value: f64,
     /// Inclusive bounds, in stored units.
     min: f64,
@@ -367,9 +404,10 @@ struct NumberRow<'a> {
 
 impl<'a> NumberRow<'a> {
     /// A row whose displayed and stored units are the same.
-    fn plain(label: &'a str, key: &'a str, value: f64, min: f64, max: f64, step: f64) -> Self {
+    fn plain(label: &'a str, key: &'static str, value: f64, min: f64, max: f64, step: f64) -> Self {
         Self {
             label,
+            subtitle: None,
             key,
             value,
             min,
@@ -381,9 +419,10 @@ impl<'a> NumberRow<'a> {
     }
 
     /// A row that shows a fraction as a percentage.
-    fn percent(label: &'a str, key: &'a str, value: f64, step: f64) -> Self {
+    fn percent(label: &'a str, key: &'static str, value: f64, step: f64) -> Self {
         Self {
             label,
+            subtitle: None,
             key,
             value,
             min: 0.0,
@@ -398,6 +437,101 @@ impl<'a> NumberRow<'a> {
         self.decimals = decimals;
         self
     }
+
+    /// A row with a second line under its title.
+    fn subtitle(mut self, subtitle: &'a str) -> Self {
+        self.subtitle = Some(subtitle);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values the rows are described with
+// ---------------------------------------------------------------------------
+
+/// The three pages the GTK preferences window offered, in its order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    General,
+    Account,
+    Media,
+}
+
+impl Page {
+    const ALL: [Page; 3] = [Page::General, Page::Account, Page::Media];
+
+    /// The page's name, which is also the second half of its element id.
+    fn key(self) -> &'static str {
+        match self {
+            Page::General => "general",
+            Page::Account => "account",
+            Page::Media => "media",
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Page::General => t("General"),
+            Page::Account => t("Account"),
+            Page::Media => t("Media"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Page::General => "⚒",
+            Page::Account => "♟",
+            Page::Media => "♫",
+        }
+    }
+}
+
+/// The two descriptor types the GTK add/edit dialog's combo offered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DescriptorKind {
+    String,
+    Regex,
+}
+
+impl DescriptorKind {
+    /// The stored `type_` token. Wire values, not labels: the media layer parses
+    /// `String` and `Regex` and skips anything else.
+    fn token(self) -> &'static str {
+        match self {
+            Self::String => "String",
+            Self::Regex => "Regex",
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::String => t("String"),
+            Self::Regex => t("Regular Expression"),
+        }
+    }
+
+    fn from_token(token: Option<&str>) -> Self {
+        match token {
+            Some("Regex") => Self::Regex,
+            _ => Self::String,
+        }
+    }
+}
+
+/// One entry of `library.version_descriptors`, byte-compatible with the GTK
+/// build's `Descriptor`: `{"content": "1080p", "type_": "String"}`. The media
+/// layer reads exactly this shape, so it is serialized, never reinterpreted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Descriptor {
+    content: String,
+    /// `String` or `Regex`. Defaulted so a GTK-era entry that omitted the field
+    /// still loads as a substring match, which is what the old reader did.
+    #[serde(default = "default_descriptor_kind", rename = "type_")]
+    type_: String,
+}
+
+fn default_descriptor_kind() -> String {
+    "String".to_string()
 }
 
 /// A text field, created on the first frame and kept for the life of the screen.
@@ -449,7 +583,7 @@ fn persist<T: 'static>(settings: &SettingsHandle, cx: &mut Context<T>) {
 // The view
 // ---------------------------------------------------------------------------
 
-/// The settings screen.
+/// The settings window.
 pub struct AppSettingsView {
     settings: Option<SettingsHandle>,
     /// Present when the caller attached one; see [`Self::with_nav`].
@@ -457,12 +591,42 @@ pub struct AppSettingsView {
     text_fields: Vec<TextField>,
     /// Per-field message shown under a field whose typed value was refused.
     text_errors: BTreeMap<&'static str, String>,
-    /// Watches the handle so a write from anywhere else — the sidebar toggling
-    /// `window.is_overlay`, a server being added — repaints this screen too.
+    /// Watches the handle so a write from anywhere else — the player writing a
+    /// resume point, a server being added — repaints this window too.
     changes: Option<watch::Receiver<Settings>>,
     /// Set once the watch loop is running; the loop needs a context, which `new`
     /// does not have.
     watching: bool,
+    /// The settings that affect the browsing cache, as last observed. Changes to
+    /// any of them invalidate that cache.
+    cache_settings: Option<(bool, bool, String)>,
+    _theme_watch: Option<gpui::Subscription>,
+    /// The page the sidebar has selected.
+    page: Page,
+    /// The combo row whose list is open, by row key.
+    open_combo: Option<&'static str>,
+    /// The background group's path field is showing.
+    background_editor: bool,
+    /// The Preferred Version subpage (an `AdwNavigationPage` in the GTK build)
+    /// is showing instead of a page.
+    version_open: bool,
+    /// Why the last descriptor entry was refused, if it was.
+    descriptors_error: Option<String>,
+    /// The descriptor being edited, when the entry field is filled from the list
+    /// rather than being a new entry.
+    descriptor_editing: Option<usize>,
+    descriptor_kind: DescriptorKind,
+    /// The descriptor entry, created on the first frame like the other fields.
+    descriptor_input: Option<Entity<TextInput>>,
+    /// The GTK preferences search field. Search narrows the page tabs and moves
+    /// the content to the first page containing the requested setting.
+    search_input: Option<Entity<TextInput>>,
+    search_query: String,
+    /// Search is an explicit header mode, as in `AdwPreferencesWindow`.
+    search_open: bool,
+    search_parent: Option<gpui::FocusHandle>,
+    /// Shared so changing pages can reliably return the content to its beginning.
+    scroll: ScrollHandle,
 }
 
 impl AppSettingsView {
@@ -475,10 +639,26 @@ impl AppSettingsView {
             text_errors: BTreeMap::new(),
             changes,
             watching: false,
+            cache_settings: None,
+            _theme_watch: None,
+            page: Page::General,
+            open_combo: None,
+            background_editor: false,
+            version_open: false,
+            descriptors_error: None,
+            descriptor_editing: None,
+            descriptor_kind: DescriptorKind::String,
+            descriptor_input: None,
+            search_input: None,
+            search_query: Default::default(),
+            search_open: false,
+            search_parent: None,
+            scroll: ScrollHandle::new(),
         }
     }
 
-    /// Gives the screen a router so the Accounts section can navigate.
+    /// Gives the window a router so the Account page can reach the server and
+    /// account screens.
     ///
     /// A builder rather than a second `new` parameter: the route table builds this
     /// view from a branch shared with every other screen, and every other branch
@@ -489,20 +669,101 @@ impl AppSettingsView {
     }
 
     // -----------------------------------------------------------------
-    // Rows
+    // Row shapes
     // -----------------------------------------------------------------
 
-    /// Renders a row of mutually exclusive choices and wires the setter.
-    ///
-    /// Each option carries a key separate from its label: the element id is built
-    /// from the key so it does not change with the locale, while the label is
-    /// what the user reads.
+    /// The title and optional subtitle block every row starts with.
+    fn row_label(title: &str, subtitle: Option<&str>, theme: Theme) -> Div {
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text)
+                    .child(SharedString::from(title.to_string())),
+            );
+        if let Some(subtitle) = subtitle {
+            column = column.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(subtitle.to_string())),
+            );
+        }
+        column
+    }
+
+    /// One `AdwActionRow`: label left, control right, one row of a boxed list.
+    fn labelled_row(title: &str, subtitle: Option<&str>, suffix: AnyElement, theme: Theme) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .w_full()
+            .min_h(px(ROW_MIN_HEIGHT))
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .child(Self::row_label(title, subtitle, theme))
+            .child(div().flex_none().child(suffix))
+    }
+
+    /// The switch control itself, without its row.
+    fn switch(
+        &self, key: &str, value: bool, theme: Theme, cx: &mut Context<Self>,
+        set: impl Fn(&mut Settings, bool) + Send + Sync + 'static,
+    ) -> AnyElement {
+        let settings = self.settings.clone();
+        let set = std::sync::Arc::new(set);
+        div()
+            .id(gpui::SharedString::from(format!("switch-{key}")))
+            .flex_none()
+            .w(px(40.0))
+            .h(px(22.0))
+            .rounded_full()
+            .cursor_pointer()
+            .p(px(2.0))
+            .flex()
+            .items_center()
+            .when(value, |this| this.bg(theme.accent).justify_end())
+            .when(!value, |this| this.bg(theme.border).justify_start())
+            .on_click(cx.listener(move |_view, _, _, cx| {
+                if let Some(settings) = &settings {
+                    let set = set.clone();
+                    settings.update(|settings| set(settings, !value));
+                    persist(settings, cx);
+                }
+                cx.notify();
+            }))
+            .child(div().w(px(18.0)).h(px(18.0)).rounded_full().bg(if value {
+                theme.background
+            } else {
+                theme.text_muted
+            }))
+            .into_any_element()
+    }
+
+    /// An `AdwSwitchRow`: a title, an optional subtitle, and a switch.
+    fn toggle_row(
+        &self, title: &str, subtitle: Option<&str>, key: &str, value: bool, theme: Theme,
+        cx: &mut Context<Self>, set: impl Fn(&mut Settings, bool) + Send + Sync + 'static,
+    ) -> AnyElement {
+        let switch = self.switch(key, value, theme, cx, set);
+        Self::labelled_row(title, subtitle, switch, theme).into_any_element()
+    }
+
+    /// A segmented pair of choices, as `AdwToggleGroup`: Text Display, Card Style.
     fn choice_row<T: Copy + PartialEq + 'static>(
         &self, row: ChoiceRow<'_, T>, current: T, theme: Theme, cx: &mut Context<Self>,
         set: impl Fn(&mut Settings, T) + Send + Sync + 'static,
     ) -> AnyElement {
         let ChoiceRow {
             label,
+            subtitle,
             key,
             options,
         } = row;
@@ -513,136 +774,249 @@ impl AppSettingsView {
         // implies the user never chose anything.
         let known = options.iter().any(|(_, _, value)| *value == current);
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w(px(ROW_WIDTH))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(label.to_string())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(options.iter().map(|(option_key, option_label, value)| {
-                        let selected = *value == current;
-                        let value = *value;
-                        let settings = settings.clone();
-                        let set = set.clone();
-                        let id = format!("setting-{key}-{option_key}");
-
-                        div()
-                            .id(gpui::SharedString::from(id))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .when(selected, |this| this.bg(theme.accent.opacity(0.25)))
-                            .when(!selected, |this| this.bg(theme.surface))
-                            .hover({
-                                let raised = theme.surface_raised;
-                                move |style| style.bg(raised)
-                            })
-                            .text_color(if selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .on_click(cx.listener(move |_view, _, _, cx| {
-                                if let Some(settings) = &settings {
-                                    let set = set.clone();
-                                    settings.update(|settings| set(settings, value));
-                                    persist(settings, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(option_label.clone())
-                    })),
-            )
-            .when(!known, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .child(t("The stored value is not one of these choices.")),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// A labelled on/off switch.
-    ///
-    /// `key` builds the element id so the id is independent of the translated
-    /// label.
-    fn toggle_row(
-        &self, label: &str, key: &str, value: bool, theme: Theme, cx: &mut Context<Self>,
-        set: impl Fn(&mut Settings, bool) + Send + Sync + 'static,
-    ) -> AnyElement {
-        let settings = self.settings.clone();
-        let set = std::sync::Arc::new(set);
-
-        div()
+        let mut group = div()
             .flex()
             .flex_row()
-            .items_center()
-            .justify_between()
-            .w(px(ROW_WIDTH))
-            .py_1()
-            .child(
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border);
+
+        for (option_key, option_label, value) in options.iter() {
+            let selected = *value == current;
+            let value = *value;
+            let settings = settings.clone();
+            let set = set.clone();
+            group = group.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_sm()
-                    .text_color(theme.text)
-                    .child(SharedString::from(label.to_string())),
-            )
-            .child(
-                div()
-                    .id(gpui::SharedString::from(format!("toggle-{key}")))
-                    .w(px(36.0))
-                    .h(px(20.0))
-                    .rounded_full()
+                    .id(gpui::SharedString::from(format!(
+                        "choice-{key}-{option_key}"
+                    )))
+                    .px_3()
+                    .py_1()
                     .cursor_pointer()
-                    .p_0p5()
-                    .flex()
-                    .when(value, |this| this.bg(theme.accent).justify_end())
-                    .when(!value, |this| this.bg(theme.border).justify_start())
+                    .text_xs()
+                    .when(selected, |this| {
+                        this.bg(theme.selected_overlay).text_color(theme.text)
+                    })
+                    .when(!selected, |this| {
+                        this.text_color(theme.text_muted).hover({
+                            let hover = theme.surface_hover;
+                            move |style| style.bg(hover)
+                        })
+                    })
                     .on_click(cx.listener(move |_view, _, _, cx| {
                         if let Some(settings) = &settings {
                             let set = set.clone();
-                            settings.update(|settings| set(settings, !value));
+                            settings.update(|settings| set(settings, value));
                             persist(settings, cx);
                         }
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded_full()
-                            .bg(theme.background),
-                    ),
+                    .child(option_label.clone()),
+            );
+        }
+
+        let mut column = div().flex().flex_col().w_full().child(Self::labelled_row(
+            label,
+            subtitle,
+            group.into_any_element(),
+            theme,
+        ));
+        if !known {
+            column = column.child(
+                div()
+                    .px(px(SPACE_3))
+                    .pb(px(SPACE_2))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(t("The stored value is not one of these choices.")),
+            );
+        }
+        column.into_any_element()
+    }
+
+    /// An `AdwComboRow`: the selected value and a chevron; pressing it lists the
+    /// choices under the row.
+    fn combo_row<T: Copy + PartialEq + 'static>(
+        &self, row: ChoiceRow<'_, T>, current: T, theme: Theme, cx: &mut Context<Self>,
+        set: impl Fn(&mut Settings, T) + Send + Sync + 'static,
+    ) -> AnyElement {
+        let ChoiceRow {
+            label,
+            subtitle,
+            key,
+            options,
+        } = row;
+        let open = self.open_combo == Some(key);
+        let selected = options
+            .iter()
+            .find(|(_, _, value)| *value == current)
+            .map(|(_, label, _)| label.clone());
+
+        let button = div()
+            .id(gpui::SharedString::from(format!("combo-{key}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px(px(SPACE_3))
+            .py_1()
+            .rounded(px(8.0))
+            .bg(theme.surface_raised)
+            .cursor_pointer()
+            .text_sm()
+            .text_color(theme.text)
+            .hover({
+                let hover = theme.surface_hover;
+                move |style| style.bg(hover)
+            })
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.open_combo = if view.open_combo == Some(key) {
+                    None
+                } else {
+                    Some(key)
+                };
+                cx.notify();
+            }))
+            .child(
+                // A value this build does not know is named as such rather than
+                // shown as an empty button.
+                div()
+                    .max_w(px(260.0))
+                    .truncate()
+                    .child(selected.clone().unwrap_or_else(|| t("Unknown"))),
             )
+            .child(div().text_xs().text_color(theme.text_muted).child("⌄"));
+
+        let settings = self.settings.clone();
+        let set = std::sync::Arc::new(set);
+        let mut column = div().flex().flex_col().w_full().child(Self::labelled_row(
+            label,
+            subtitle,
+            button.into_any_element(),
+            theme,
+        ));
+
+        if open {
+            let mut list = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .gap_1()
+                .w_full()
+                .px(px(SPACE_3))
+                .pb(px(SPACE_2));
+            for (option_key, option_label, value) in options.iter() {
+                let is_selected = *value == current;
+                let value = *value;
+                let settings = settings.clone();
+                let set = set.clone();
+                list = list.child(
+                    div()
+                        .id(gpui::SharedString::from(format!(
+                            "combo-{key}-{option_key}"
+                        )))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(is_selected, |this| {
+                            this.bg(theme.selected_overlay).text_color(theme.text)
+                        })
+                        .when(!is_selected, |this| {
+                            this.bg(theme.surface_raised)
+                                .text_color(theme.text_muted)
+                                .hover({
+                                    let hover = theme.surface_hover;
+                                    move |style| style.bg(hover)
+                                })
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(settings) = &settings {
+                                let set = set.clone();
+                                settings.update(|settings| set(settings, value));
+                                persist(settings, cx);
+                            }
+                            view.open_combo = None;
+                            cx.notify();
+                        }))
+                        .child(option_label.clone()),
+                );
+            }
+            column = column.child(list);
+        }
+        column.into_any_element()
+    }
+
+    /// One radio row of the GPU-context group, shaped like the GTK
+    /// `GtkCheckButton` rows: the mark at the left of the title.
+    fn radio_row(
+        &self, title: &str, subtitle: Option<&str>, key: &'static str, option_key: &'static str,
+        selected: bool, theme: Theme, cx: &mut Context<Self>,
+        set: impl Fn(&mut Settings) + Send + Sync + 'static,
+    ) -> AnyElement {
+        let settings = self.settings.clone();
+        let set = std::sync::Arc::new(set);
+        let mark = div()
+            .flex_none()
+            .w(px(18.0))
+            .h(px(18.0))
+            .rounded_full()
+            .border_1()
+            .border_color(if selected { theme.accent } else { theme.border })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .rounded_full()
+                    .when(selected, |this| this.bg(theme.accent))
+                    .when(!selected, |this| this.bg(theme.surface)),
+            );
+
+        div()
+            .id(gpui::SharedString::from(format!(
+                "radio-{key}-{option_key}"
+            )))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .min_h(px(ROW_MIN_HEIGHT))
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .cursor_pointer()
+            .hover({
+                let hover = theme.surface_hover;
+                move |style| style.bg(hover)
+            })
+            .child(mark)
+            .child(Self::row_label(title, subtitle, theme))
+            .on_click(cx.listener(move |_view, _, _, cx| {
+                if let Some(settings) = &settings {
+                    let set = set.clone();
+                    settings.update(|settings| set(settings));
+                    persist(settings, cx);
+                }
+                cx.notify();
+            }))
             .into_any_element()
     }
 
-    /// A numeric setting: `−`, the value, `+`.
-    ///
-    /// One click is one write, so holding a key cannot produce a burst of saves,
-    /// and the step is per row so a full range is a reachable number of clicks.
+    /// An `AdwSpinRow`: `−` value `+`, with the value in the units the user reads.
     fn number_row(
         &self, row: NumberRow<'_>, theme: Theme, cx: &mut Context<Self>,
         set: impl Fn(&mut Settings, f64) + Send + Sync + 'static,
     ) -> AnyElement {
         let NumberRow {
             label,
+            subtitle,
             key,
             value,
             min,
@@ -667,16 +1041,15 @@ impl AppSettingsView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded_md()
-                .bg(theme.surface)
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
                 .text_color(theme.text)
                 .text_sm()
                 .cursor_pointer()
                 .hover({
-                    let raised = theme.surface_raised;
-                    move |style| style.bg(raised)
+                    let hover = theme.surface_hover;
+                    move |style| style.bg(hover)
                 })
                 .on_click(cx.listener(move |_view, _, _, cx| {
                     if let Some(settings) = &settings {
@@ -690,50 +1063,37 @@ impl AppSettingsView {
                 .child(glyph)
         };
 
-        div()
+        let control = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .w(px(ROW_WIDTH))
-            .py_1()
+            .gap_1()
+            .rounded(px(8.0))
+            .bg(theme.surface_raised)
+            .px_1()
+            .py_0p5()
+            .child(step_button("−", "dec", -step))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .id(gpui::SharedString::from(format!("number-{key}-value")))
+                    .w(px(56.0))
+                    .text_center()
                     .text_sm()
                     .text_color(theme.text)
-                    .child(SharedString::from(label.to_string())),
+                    // `max(0.0)` turns a negative zero from the step arithmetic
+                    // into `0`, which is what a user expects to read.
+                    .child(SharedString::from(format!(
+                        "{:.*}",
+                        decimals,
+                        if display == 0.0 { 0.0 } else { display }
+                    ))),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(step_button("−", "dec", -step))
-                    .child(
-                        div()
-                            .id(gpui::SharedString::from(format!("number-{key}-value")))
-                            .w(px(64.0))
-                            .text_center()
-                            .text_sm()
-                            .text_color(theme.text)
-                            // `max(-0.0)` turns a negative zero from the step
-                            // arithmetic into `0`, which is what a user expects
-                            // to read.
-                            .child(SharedString::from(format!(
-                                "{:.*}",
-                                decimals,
-                                if display == 0.0 { 0.0 } else { display }
-                            ))),
-                    )
-                    .child(step_button("+", "inc", step)),
-            )
-            .into_any_element()
+            .child(step_button("+", "inc", step));
+
+        Self::labelled_row(label, subtitle, control.into_any_element(), theme).into_any_element()
     }
 
-    /// A single-line text field that commits on Enter.
+    /// An `AdwEntryRow`: a title, and a text field that commits on Enter.
     fn text_row(&self, key: &'static str, label: String, value: &str, theme: Theme) -> AnyElement {
         // The entity is created once, by `ensure_text_fields`, and looked up here.
         // Rendering therefore never creates or destroys a field, so a repaint
@@ -744,14 +1104,23 @@ impl AppSettingsView {
         };
         let error = self.text_errors.get(key).cloned();
 
-        let mut row = div().flex().flex_col().gap_1().w(px(ROW_WIDTH)).child(
+        let row = Self::labelled_row(
+            &label,
+            None,
             div()
                 .w(px(FIELD_WIDTH))
-                .child(text_input::labelled(label, field.input.clone(), theme)),
+                .flex_none()
+                .child(field.input.clone())
+                .into_any_element(),
+            theme,
         );
+
+        let mut column = div().flex().flex_col().w_full().child(row);
         if let Some(message) = error {
-            row = row.child(
+            column = column.child(
                 div()
+                    .px(px(SPACE_3))
+                    .pb(px(SPACE_2))
                     .text_xs()
                     .text_color(theme.danger)
                     .child(SharedString::from(message)),
@@ -760,14 +1129,144 @@ impl AppSettingsView {
         // The stored value is shown when the field is empty, so a user can see
         // what is currently in effect without the field fighting their typing.
         if value.is_empty() {
-            row = row.child(
+            column = column.child(
                 div()
+                    .px(px(SPACE_3))
+                    .pb(px(SPACE_2))
                     .text_xs()
                     .text_color(theme.text_muted)
                     .child(t("Empty means the default.")),
             );
         }
-        row.into_any_element()
+        column.into_any_element()
+    }
+
+    /// An `AdwActionRow` whose whole surface is clickable, with an optional
+    /// suffix: the background picture row, the version subpage, the cache row.
+    fn action_row(
+        &self, id: &'static str, title: &str, subtitle: Option<&str>, suffix: Option<AnyElement>,
+        theme: Theme, cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let suffix: AnyElement = suffix.unwrap_or_else(|| {
+            div()
+                .text_sm()
+                .text_color(theme.text_muted)
+                .child("›")
+                .into_any_element()
+        });
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .w_full()
+            .min_h(px(ROW_MIN_HEIGHT))
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .cursor_pointer()
+            .hover({
+                let hover = theme.surface_hover;
+                move |style| style.bg(hover)
+            })
+            .child(Self::row_label(title, subtitle, theme))
+            .child(div().flex_none().child(suffix))
+            .on_click(cx.listener(move |view, _, _, cx| on_click(view, cx)))
+            .into_any_element()
+    }
+
+    /// A small icon button, used for the trash and the arrows the GTK rows had.
+    fn icon_button(
+        id: impl Into<SharedString>, glyph: &'static str, theme: Theme, cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .text_color(theme.text_muted)
+            .text_sm()
+            .cursor_pointer()
+            .hover({
+                let hover = theme.surface_hover;
+                move |style| style.bg(hover).text_color(theme.text)
+            })
+            .on_click(cx.listener(move |view, _, _, cx| on_click(view, cx)))
+            .child(glyph)
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------
+    // A boxed group
+    // -----------------------------------------------------------------
+
+    /// One `AdwPreferencesGroup`: a header (title, description, optional suffix)
+    /// over a rounded card of rows with one hairline between each pair.
+    fn group(
+        title: String, description: Option<String>, header_suffix: Option<AnyElement>,
+        rows: Vec<AnyElement>, theme: Theme,
+    ) -> AnyElement {
+        let labels = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(title),
+            )
+            .when_some(description, |labels, text| {
+                labels.child(div().text_sm().text_color(theme.text_muted).child(text))
+            });
+        let mut header = div().flex().items_center().gap_3().w_full().child(labels);
+        if let Some(suffix) = header_suffix {
+            header = header.child(div().flex_none().child(suffix));
+        }
+
+        // Every row after the first gets a hairline above it, inset by the same
+        // gutter as the text, which is what a `GtkListBox` with `.boxed-list` and
+        // `AdwActionRow`s draws.
+        let count = rows.len();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(GROUP_RADIUS))
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden();
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                body = body.child(
+                    div()
+                        .flex_none()
+                        .h(px(1.0))
+                        .mx(px(SPACE_3))
+                        .bg(theme.border),
+                );
+            }
+            body = body.child(row);
+        }
+        debug_assert!(count > 0, "a group with no rows would be an empty box");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(header)
+            .child(body)
+            .into_any_element()
     }
 
     /// Creates every text field on the first frame.
@@ -787,7 +1286,7 @@ impl AppSettingsView {
         // (key, placeholder msgid, current value). A placeholder rather than the
         // stored value for the colours and the proxy: those are long, and showing
         // the shape of a valid entry is more useful than repeating the default.
-        let fields: [(&'static str, String, &str); 9] = [
+        let fields: Vec<(&'static str, String, &str)> = vec![
             (TEXT_ACCENT, t("#RRGGBB"), &snapshot.theme.accent_color),
             (
                 TEXT_BACKGROUND_PICTURE,
@@ -813,11 +1312,6 @@ impl AppSettingsView {
                 TEXT_SUBTITLE_BACKGROUND_COLOR,
                 t("rgba(r,g,b,a)"),
                 &snapshot.subtitle.background_color,
-            ),
-            (
-                TEXT_VERSION_DESCRIPTORS,
-                "[]".to_string(),
-                &snapshot.library.version_descriptors,
             ),
             (
                 TEXT_PROXY,
@@ -846,14 +1340,55 @@ impl AppSettingsView {
             .detach();
             self.text_fields.push(TextField { key, input });
         }
+
+        // The descriptor entry is not one of the list above: it is a draft, and
+        // `commit_text` has no business clearing a settings field with it.
+        let descriptor_input = cx.new(|cx| TextInput::new(theme, t("Descriptor"), cx));
+        cx.subscribe(
+            &descriptor_input,
+            move |view, _input, event: &Submitted, cx| {
+                let text = event.0.clone();
+                view.commit_descriptor(text, cx);
+            },
+        )
+        .detach();
+        self.descriptor_input = Some(descriptor_input);
+
+        let search_input = cx.new(|cx| TextInput::new(theme, t("Search"), cx));
+        cx.subscribe(&search_input, |view, _input, event: &Changed, cx| {
+            view.search_query = event.0.trim().to_lowercase();
+            if !view.search_query.is_empty() {
+                if let Some(page) = Page::ALL
+                    .into_iter()
+                    .find(|page| view.page_matches_search(*page))
+                {
+                    view.page = page;
+                    view.version_open = false;
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&search_input, |view, _input, _: &Cancelled, cx| {
+            // Escape leaves the preferences search mode; it must not bubble to
+            // the window-modal handler and dismiss Preferences itself.
+            view.search_open = false;
+            view.search_query.clear();
+            if let Some(input) = &view.search_input {
+                input.update(cx, |input, cx| input.set_text("", cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        self.search_input = Some(search_input);
     }
 
     /// Applies one typed value, or records why it was refused.
     ///
-    /// Only one arm writes a field that can be refused, so this reads as a table:
-    /// validate where a bad value would otherwise be silently ignored, store
-    /// verbatim everywhere else (the schema keeps these as strings precisely so a
-    /// value the UI does not model survives).
+    /// Only the accent arm writes a value that can be refused, so this reads as a
+    /// table: validate where a bad value would otherwise be silently ignored,
+    /// store verbatim everywhere else (the schema keeps these as strings precisely
+    /// so a value the UI does not model survives).
     fn commit_text(&mut self, key: &'static str, text: String, cx: &mut Context<Self>) {
         let Some(settings) = self.settings.clone() else {
             return;
@@ -888,19 +1423,6 @@ impl AppSettingsView {
             TEXT_SUBTITLE_BACKGROUND_COLOR => {
                 settings.update(|settings| settings.subtitle.background_color = value);
             }
-            TEXT_VERSION_DESCRIPTORS => {
-                // Kept as the schema stores it: a JSON array whose entry shape
-                // belongs to the media layer. Checking that it is an array is what
-                // stops a typo from silently dropping every version preference,
-                // which is how the legacy UI read it.
-                let parses_as_list = value.starts_with('[')
-                    && serde_json::from_str::<serde_json::Value>(&value).is_ok();
-                if parses_as_list {
-                    settings.update(|settings| settings.library.version_descriptors = value);
-                } else {
-                    self.text_errors.insert(key, t("That is not a JSON list."));
-                }
-            }
             TEXT_PROXY => {
                 // An empty string is a direct connection, which is the schema's
                 // own default, so clearing it is a valid choice.
@@ -919,844 +1441,550 @@ impl AppSettingsView {
     }
 
     // -----------------------------------------------------------------
-    // Sections
+    // Preferred video version (the `AdwNavigationPage` subpage)
     // -----------------------------------------------------------------
 
-    fn section(
-        title: String, caption: Option<String>, rows: Vec<AnyElement>, theme: Theme,
-    ) -> AnyElement {
-        let mut block = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().text_base().text_color(theme.text).child(title));
-        if let Some(caption) = caption {
-            block = block.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(caption)),
-            );
-        }
-        block
-            .child(div().flex().flex_col().gap_2().children(rows))
-            .child(widgets::divider(theme))
-            .into_any_element()
+    fn descriptors(settings: &SettingsHandle) -> Vec<Descriptor> {
+        // The legacy reader used `unwrap_or_default`, so an unreadable list means
+        // "no preference" rather than an error page.
+        serde_json::from_str(&settings.settings().library.version_descriptors).unwrap_or_default()
     }
 
-    fn appearance_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn write_descriptors(&mut self, list: &[Descriptor], cx: &mut Context<Self>) {
         let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
+            return;
+        };
+        let Ok(json) = serde_json::to_string(list) else {
+            tracing::warn!("could not serialize the version descriptors");
+            return;
+        };
+        settings.update(|settings| settings.library.version_descriptors = json);
+        persist(&settings, cx);
+        cx.notify();
+    }
+
+    /// Adds the draft, or replaces the entry being edited.
+    fn commit_descriptor(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            self.descriptors_error = Some(t("The descriptor cannot be empty."));
+            cx.notify();
+            return;
+        }
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        let mut list = Self::descriptors(&settings);
+        let entry = Descriptor {
+            content: text,
+            type_: self.descriptor_kind.token().to_string(),
+        };
+
+        match self.descriptor_editing.take() {
+            Some(index) if index < list.len() => list[index] = entry,
+            _ => {
+                if list.contains(&entry) {
+                    self.descriptors_error = Some(t("That descriptor is already in the list."));
+                    cx.notify();
+                    return;
+                }
+                list.push(entry);
+            }
+        }
+
+        self.descriptors_error = None;
+        if let Some(input) = &self.descriptor_input {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.descriptor_kind = DescriptorKind::String;
+        self.write_descriptors(&list, cx);
+    }
+
+    /// Loads one descriptor into the entry, so Save replaces it rather than adding
+    /// a second copy. That is the GTK edit dialog's behaviour, minus the dialog.
+    fn edit_descriptor(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        let list = Self::descriptors(&settings);
+        let Some(entry) = list.get(index) else {
+            return;
+        };
+        self.descriptor_kind = DescriptorKind::from_token(Some(entry.type_.as_str()));
+        self.descriptor_editing = Some(index);
+        self.descriptors_error = None;
+        if let Some(input) = &self.descriptor_input {
+            let content = entry.content.clone();
+            input.update(cx, |input, cx| input.set_text(content, cx));
+        }
+        cx.notify();
+    }
+
+    fn remove_descriptor(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        let mut list = Self::descriptors(&settings);
+        if index >= list.len() {
+            return;
+        }
+        list.remove(index);
+        // The index the entry was pointing at is gone; stop editing rather than
+        // silently retargeting the next row.
+        self.descriptor_editing = None;
+        if let Some(input) = &self.descriptor_input {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.write_descriptors(&list, cx);
+    }
+
+    // -----------------------------------------------------------------
+    // Pages
+    // -----------------------------------------------------------------
+
+    fn general_page(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(settings) = self.settings.clone() else {
+            return Vec::new();
         };
         let snapshot = settings.settings();
-        let modes = theme_mode_options();
-        let mut rows = vec![self.choice_row(
-            ChoiceRow {
-                label: &t("Theme"),
-                key: "theme",
-                options: &modes,
-            },
-            snapshot.theme.mode,
+        let audio_language = language_options();
+        let subtitle_language = language_options();
+        let action_after_end = action_after_end_options();
+        let theme_modes = theme_mode_options();
+        let text_display = text_display_options();
+        let card_style = card_style_options();
+        let sort_by = sort_by_options();
+        let sort_order = sort_order_options();
+
+        let mut groups = Vec::new();
+
+        // Preferred Language — the two combo rows the GTK General page opened with.
+        groups.push(Self::group(
+            t("Preferred Language"),
+            Some(t("This is globally effective")),
+            None,
+            vec![
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Preferred Audio Language"),
+                        subtitle: None,
+                        key: "audio-preferred-lang",
+                        options: &audio_language,
+                    },
+                    snapshot.video.audio_preferred_lang,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.audio_preferred_lang = value,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Preferred Subtitle Language"),
+                        subtitle: None,
+                        key: "subtitle-preferred-lang",
+                        options: &subtitle_language,
+                    },
+                    snapshot.subtitle.preferred_lang,
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.preferred_lang = value,
+                ),
+            ],
             theme,
-            cx,
-            |settings, value| settings.theme.mode = value,
-        )];
-        rows.push(self.toggle_row(
-            &t("Use Custom Accent Color"),
-            "custom-accent",
-            snapshot.theme.use_custom_accent_color,
-            theme,
-            cx,
-            |settings, value| settings.theme.use_custom_accent_color = value,
         ));
-        rows.push(self.text_row(
-            TEXT_ACCENT,
-            t("Accent Color"),
-            &snapshot.theme.accent_color,
+
+        groups.push(Self::group(
+            t("Playback"),
+            None,
+            None,
+            vec![self.toggle_row(
+                &t("Automatically Skip Intros and Outros"),
+                Some(&t("Jellyfin only")),
+                "auto-skip-intro-outro",
+                snapshot.playback.auto_skip_intro_outro,
+                theme,
+                cx,
+                |settings, value| settings.playback.auto_skip_intro_outro = value,
+            )],
             theme,
         ));
-        rows.push(self.toggle_row(
-            &t("Overlay the sidebar on the content"),
-            "sidebar-overlay",
-            snapshot.window.is_overlay,
+
+        let appearance = vec![
+            self.toggle_row(
+                &t("Use Custom Accent Color"),
+                Some(&t("Disable to follow the system accent color")),
+                "custom-accent",
+                snapshot.theme.use_custom_accent_color,
+                theme,
+                cx,
+                |settings, value| settings.theme.use_custom_accent_color = value,
+            ),
+            self.text_row(
+                TEXT_ACCENT,
+                t("Accent Color"),
+                &snapshot.theme.accent_color,
+                theme,
+            ),
+            self.toggle_row(
+                &t("Hide Sidebar"),
+                Some(&t("Hides the navigation bar")),
+                "sidebar-overlay",
+                snapshot.window.is_overlay,
+                theme,
+                cx,
+                |settings, value| settings.window.is_overlay = value,
+            ),
+            self.choice_row(
+                ChoiceRow {
+                    label: &t("Text Display"),
+                    subtitle: None,
+                    key: "item-labels",
+                    options: &text_display,
+                },
+                snapshot.library.item_text_display,
+                theme,
+                cx,
+                |settings, value| settings.library.item_text_display = value,
+            ),
+            self.choice_row(
+                ChoiceRow {
+                    label: &t("Card Style"),
+                    subtitle: None,
+                    key: "card-style",
+                    options: &card_style,
+                },
+                snapshot.library.item_card_style,
+                theme,
+                cx,
+                |settings, value| settings.library.item_card_style = value,
+            ),
+        ];
+        groups.push(Self::group(t("Appearance"), None, None, appearance, theme));
+
+        groups.push(Self::group(
+            t("Home Page"),
+            None,
+            None,
+            vec![
+                self.toggle_row(
+                    &t("Refresh when returning to home page"),
+                    None,
+                    "refresh-on-return",
+                    snapshot.library.is_refresh,
+                    theme,
+                    cx,
+                    |settings, value| settings.library.is_refresh = value,
+                ),
+                self.toggle_row(
+                    &t("Merge Continue Watching and Next Up"),
+                    Some(&t("Jellyfin only")),
+                    "merge-resume",
+                    snapshot.library.merge_resume_and_next_up,
+                    theme,
+                    cx,
+                    |settings, value| settings.library.merge_resume_and_next_up = value,
+                ),
+            ],
             theme,
-            cx,
-            |settings, value| settings.window.is_overlay = value,
         ));
-        rows.push(widgets::divider(theme).into_any_element());
-        rows.push(self.toggle_row(
-            &t("Show the library background"),
+
+        // Background: the switch lives in the group header, as the GTK page's
+        // `header_suffix` did.
+        let background_switch = self.switch(
             "background-enabled",
             snapshot.background.enabled,
             theme,
             cx,
             |settings, value| settings.background.enabled = value,
-        ));
-        rows.push(self.text_row(
-            TEXT_BACKGROUND_PICTURE,
-            t("Background picture"),
-            &snapshot.background.root_pic,
-            theme,
-        ));
-        rows.push(
-            div()
-                .w(px(ROW_WIDTH))
-                .child(widgets::ghost_button(
-                    "background-clear",
-                    t("Clear the background picture"),
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        let Some(settings) = view.settings.clone() else {
-                            return;
-                        };
-                        settings.update(|settings| settings.background.root_pic.clear());
-                        // Clear the field too, so the screen does not keep
-                        // showing a path that is no longer stored.
-                        if let Some(field) = view
-                            .text_fields
-                            .iter()
-                            .find(|field| field.key == TEXT_BACKGROUND_PICTURE)
-                        {
-                            let input = field.input.clone();
-                            input.update(cx, |input, cx| input.set_text("", cx));
-                        }
-                        persist(&settings, cx);
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element(),
         );
-        rows.push(self.number_row(
+        let mut background_rows = vec![self.action_row(
+            "background-picture-row",
+            &t("Default"),
+            None,
+            Some(Self::icon_button(
+                "background-clear",
+                "🗑",
+                theme,
+                cx,
+                |view, cx| {
+                    let Some(settings) = view.settings.clone() else {
+                        return;
+                    };
+                    settings.update(|settings| settings.background.root_pic.clear());
+                    // Clear the field too, so the screen does not keep
+                    // showing a path that is no longer stored.
+                    if let Some(field) = view
+                        .text_fields
+                        .iter()
+                        .find(|field| field.key == TEXT_BACKGROUND_PICTURE)
+                    {
+                        let input = field.input.clone();
+                        input.update(cx, |input, cx| input.set_text("", cx));
+                    }
+                    persist(&settings, cx);
+                    cx.notify();
+                },
+            )),
+            theme,
+            cx,
+            |view, cx| {
+                view.background_editor = !view.background_editor;
+                cx.notify();
+            },
+        )];
+        if self.background_editor {
+            background_rows.push(self.text_row(
+                TEXT_BACKGROUND_PICTURE,
+                t("Background picture"),
+                &snapshot.background.root_pic,
+                theme,
+            ));
+        }
+        background_rows.push(self.number_row(
             NumberRow::plain(
-                &t("Background opacity (%)"),
+                &t("Opacity"),
                 "background-opacity",
                 f64::from(snapshot.background.opacity),
                 0.0,
-                100.0,
-                5.0,
+                40.0,
+                1.0,
             ),
             theme,
             cx,
             |settings, value| settings.background.opacity = value.round() as i32,
         ));
-        rows.push(self.toggle_row(
-            &t("Blur the background"),
+        background_rows.push(self.toggle_row(
+            &t("Blur"),
+            None,
             "background-blur",
             snapshot.background.blur_enabled,
             theme,
             cx,
             |settings, value| settings.background.blur_enabled = value,
         ));
-        rows.push(self.number_row(
+        background_rows.push(self.number_row(
             NumberRow::plain(
                 &t("Blur Radius"),
                 "background-blur-radius",
                 f64::from(snapshot.background.blur),
                 0.0,
-                64.0,
+                40.0,
                 1.0,
             ),
             theme,
             cx,
             |settings, value| settings.background.blur = value.round() as i32,
         ));
-
-        Self::section(
-            t("Appearance"),
-            Some(t(
-                "Theme and accent changes take effect the next time the window opens.",
-            )),
-            rows,
-            theme,
-        )
-    }
-
-    fn library_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
-        };
-        let snapshot = settings.settings();
-        let text_display = text_display_options();
-        let card_style = card_style_options();
-        let sort_by = sort_by_options();
-        let sort_order = sort_order_options();
-        let mut rows = vec![self.choice_row(
-            ChoiceRow {
-                label: &t("Text Display"),
-                key: "item-labels",
-                options: &text_display,
-            },
-            snapshot.library.item_text_display,
-            theme,
-            cx,
-            |settings, value| settings.library.item_text_display = value,
-        )];
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Card Style"),
-                key: "card-style",
-                options: &card_style,
-            },
-            snapshot.library.item_card_style,
-            theme,
-            cx,
-            |settings, value| settings.library.item_card_style = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Sort by"),
-                key: "sort-by",
-                options: &sort_by,
-            },
-            snapshot.library.list_sort_by,
-            theme,
-            cx,
-            |settings, value| settings.library.list_sort_by = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Sort order"),
-                key: "sort-order",
-                options: &sort_order,
-            },
-            snapshot.library.list_sort_order,
-            theme,
-            cx,
-            |settings, value| settings.library.list_sort_order = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Merge Continue Watching and Next Up"),
-            "merge-resume",
-            snapshot.library.merge_resume_and_next_up,
-            theme,
-            cx,
-            |settings, value| settings.library.merge_resume_and_next_up = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Show the Daily Recommend row"),
-            "daily-recommend",
-            snapshot.library.daily_recommend,
-            theme,
-            cx,
-            |settings, value| settings.library.daily_recommend = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Refresh when returning to the home page"),
-            "refresh-on-return",
-            snapshot.library.is_refresh,
-            theme,
-            cx,
-            |settings, value| settings.library.is_refresh = value,
-        ));
-        rows.push(self.text_row(
-            TEXT_VERSION_DESCRIPTORS,
-            t("Preferred Video Version"),
-            &snapshot.library.version_descriptors,
+        groups.push(Self::group(
+            t("Background"),
+            None,
+            Some(background_switch),
+            background_rows,
             theme,
         ));
 
-        Self::section(t("Library"), None, rows, theme)
-    }
-
-    fn playback_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
-        };
-        let snapshot = settings.settings();
-        let action = action_after_end_options();
-        let repeat = repeat_mode_options();
-        // `music_repeat_mode` is a plain string; an empty one means "never set",
-        // which the UI shows as None. Narrowed to a token, not a label: the chip
-        // matches the wire value, so translating a label can never change what is
-        // stored.
-        let repeat_value = repeat_token(&snapshot.playback.music_repeat_mode);
-        let mut rows = vec![self.toggle_row(
-            &t("Resume from the last position"),
-            "use-resume",
-            snapshot.playback.resume,
-            theme,
-            cx,
-            |settings, value| settings.playback.resume = value,
-        )];
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("When the video ends"),
-                key: "action-after-end",
-                options: &action,
-            },
-            snapshot.playback.action_after_video_end,
-            theme,
-            cx,
-            |settings, value| settings.playback.action_after_video_end = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Automatically skip intros and outros"),
-            "auto-skip-intro-outro",
-            snapshot.playback.auto_skip_intro_outro,
-            theme,
-            cx,
-            |settings, value| settings.playback.auto_skip_intro_outro = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Report playback progress"),
-            "progress-enabled",
-            snapshot.playback.progress_enabled,
-            theme,
-            cx,
-            |settings, value| settings.playback.progress_enabled = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Repeat Mode"),
-                key: "music-repeat",
-                options: &repeat,
-            },
-            repeat_value,
-            theme,
-            cx,
-            |settings, value: &'static str| settings.playback.music_repeat_mode = value.to_string(),
-        ));
-
-        Self::section(t("Playback"), None, rows, theme)
-    }
-
-    fn video_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
-        };
-        let snapshot = settings.settings();
-        let hwdec = hwdec_options();
-        let renderer = renderer_options();
-        let scale = video_scale_options();
-        let channel = audio_channel_options();
-        let language = language_options();
-        let mut rows = vec![self.choice_row(
-            ChoiceRow {
-                label: &t("Hardware decoding"),
-                key: "hwdec",
-                options: &hwdec,
-            },
-            snapshot.video.hwdec,
-            theme,
-            cx,
-            |settings, value| settings.video.hwdec = value,
-        )];
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Video renderer"),
-                key: "renderer",
-                options: &renderer,
-            },
-            snapshot.video.renderer,
-            theme,
-            cx,
-            |settings, value| settings.video.renderer = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Video Upscale"),
-                key: "scale",
-                options: &scale,
-            },
-            snapshot.video.scale,
-            theme,
-            cx,
-            |settings, value| settings.video.scale = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Video Deband"),
-            "deband",
-            snapshot.video.deband,
-            theme,
-            cx,
-            |settings, value| settings.video.deband = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Rec. 2100 PQ"),
-            "rec2100-pq",
-            snapshot.video.rec2100_pq_enabled,
-            theme,
-            cx,
-            |settings, value| settings.video.rec2100_pq_enabled = value,
-        ));
-        rows.push(widgets::divider(theme).into_any_element());
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Cache size (MiB)"),
-                "cache-size",
-                f64::from(snapshot.video.cache_size),
-                0.0,
-                10240.0,
-                50.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.video.cache_size = value.round() as i32,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Cache time (seconds)"),
-                "cache-time",
-                f64::from(snapshot.video.cache_time),
-                0.0,
-                3600.0,
-                10.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.video.cache_time = value.round() as i32,
-        ));
-        rows.push(widgets::divider(theme).into_any_element());
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Seek forward step (seconds)"),
-                "seek-forward",
-                f64::from(snapshot.video.seek_forward_step),
-                1.0,
-                600.0,
-                1.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.video.seek_forward_step = value.round() as i32,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Seek backward step (seconds)"),
-                "seek-backward",
-                f64::from(snapshot.video.seek_backward_step),
-                1.0,
-                600.0,
-                1.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.video.seek_backward_step = value.round() as i32,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Default volume"),
-                "default-volume",
-                f64::from(snapshot.video.default_volume),
-                0.0,
-                100.0,
-                5.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.video.default_volume = value.round() as i32,
-        ));
-        rows.push(widgets::divider(theme).into_any_element());
-        rows.push(self.toggle_row(
-            &t("Force stereo output"),
-            "force-stereo",
-            snapshot.video.force_stereo,
-            theme,
-            cx,
-            |settings, value| settings.video.force_stereo = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Audio channel"),
-                key: "audio-channel",
-                options: &channel,
-            },
-            snapshot.video.audio_channel,
-            theme,
-            cx,
-            |settings, value| settings.video.audio_channel = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Preferred Audio Language"),
-                key: "audio-preferred-lang",
-                options: &language,
-            },
-            snapshot.video.audio_preferred_lang,
-            theme,
-            cx,
-            |settings, value| settings.video.audio_preferred_lang = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Show the buffer speed label"),
-            "show-buffer-speed",
-            snapshot.video.show_buffer_speed,
-            theme,
-            cx,
-            |settings, value| settings.video.show_buffer_speed = value,
-        ));
-
-        Self::section(t("Video"), None, rows, theme)
-    }
-
-    fn subtitle_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
-        };
-        let snapshot = settings.settings();
-        let language = language_options();
-        let justify = justify_options();
-        let border_style = border_style_options();
-        let mut rows = vec![self.choice_row(
-            ChoiceRow {
-                label: &t("Preferred Subtitle Language"),
-                key: "subtitle-preferred-lang",
-                options: &language,
-            },
-            snapshot.subtitle.preferred_lang,
-            theme,
-            cx,
-            |settings, value| settings.subtitle.preferred_lang = value,
-        )];
-        rows.push(self.toggle_row(
-            &t("Bold"),
-            "subtitle-bold",
-            snapshot.subtitle.bold,
-            theme,
-            cx,
-            |settings, value| settings.subtitle.bold = value,
-        ));
-        rows.push(self.toggle_row(
-            &t("Italic"),
-            "subtitle-italic",
-            snapshot.subtitle.italic,
-            theme,
-            cx,
-            |settings, value| settings.subtitle.italic = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Justification"),
-                key: "subtitle-justify",
-                options: &justify,
-            },
-            snapshot.subtitle.justify,
-            theme,
-            cx,
-            |settings, value| settings.subtitle.justify = value,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Position"),
-                "subtitle-position",
-                f64::from(snapshot.subtitle.position),
-                0.0,
-                150.0,
-                5.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.subtitle.position = value.round() as i32,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Subtitle Text Size"),
-                "subtitle-size",
-                f64::from(snapshot.subtitle.size),
-                8.0,
-                128.0,
-                2.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.subtitle.size = value.round() as i32,
-        ));
-        rows.push(
-            self.number_row(
-                NumberRow::plain(
-                    &t("Subtitle Text Scale"),
-                    "subtitle-scale",
-                    snapshot.subtitle.scale,
-                    0.5,
-                    3.0,
-                    0.05,
-                )
-                .decimals(2),
-                theme,
-                cx,
-                |settings, value| settings.subtitle.scale = value,
-            ),
-        );
-        rows.push(self.text_row(
-            TEXT_SUBTITLE_FONT,
-            t("Font family"),
-            &snapshot.subtitle.font,
-            theme,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Border Style"),
-                key: "subtitle-border-style",
-                options: &border_style,
-            },
-            snapshot.subtitle.border_style,
-            theme,
-            cx,
-            |settings, value| settings.subtitle.border_style = value,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Border Size"),
-                "subtitle-border-size",
-                f64::from(snapshot.subtitle.border_size),
-                0.0,
-                20.0,
-                1.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.subtitle.border_size = value.round() as i32,
-        ));
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Shadow Offset"),
-                "subtitle-shadow-offset",
-                f64::from(snapshot.subtitle.shadow_offset),
-                0.0,
-                20.0,
-                1.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.subtitle.shadow_offset = value.round() as i32,
-        ));
-        rows.push(self.toggle_row(
-            &t("Stretch Image Subtitles to Screen"),
-            "subtitle-stretch-image-subs",
-            snapshot.subtitle.stretch_image_subs_to_screen,
-            theme,
-            cx,
-            |settings, value| settings.subtitle.stretch_image_subs_to_screen = value,
-        ));
-        rows.push(self.text_row(
-            TEXT_SUBTITLE_TEXT_COLOR,
-            t("Subtitle Color"),
-            &snapshot.subtitle.text_color,
-            theme,
-        ));
-        rows.push(self.text_row(
-            TEXT_SUBTITLE_BORDER_COLOR,
-            t("Border Color"),
-            &snapshot.subtitle.border_color,
-            theme,
-        ));
-        rows.push(self.text_row(
-            TEXT_SUBTITLE_BACKGROUND_COLOR,
-            t("Background Color"),
-            &snapshot.subtitle.background_color,
-            theme,
-        ));
-
-        Self::section(t("Subtitles"), None, rows, theme)
-    }
-
-    fn danmaku_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
-        };
-        let snapshot = settings.settings();
-        let intensity = danmaku_intensity_options();
-        let mut rows = vec![self.toggle_row(
-            &t("Show danmaku"),
-            "danmaku-enabled",
-            snapshot.danmaku.enabled,
-            theme,
-            cx,
-            |settings, value| settings.danmaku.enabled = value,
-        )];
-        // Two opacity keys exist in the schema. `mpv_opacity` is the one the
-        // renderer reads, so it is the one labelled plainly; `opacity` is kept
-        // separately because the GTK build wrote it and nothing folded the two.
-        rows.push(self.number_row(
-            NumberRow::percent(
-                &t("Danmaku opacity (%)"),
-                "danmaku-opacity",
-                snapshot.danmaku.mpv_opacity,
-                5.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.danmaku.mpv_opacity = value,
-        ));
-        rows.push(self.number_row(
-            NumberRow::percent(
-                &t("Legacy danmaku opacity (%)"),
-                "danmaku-legacy-opacity",
-                snapshot.danmaku.opacity,
-                5.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.danmaku.opacity = value,
-        ));
-        rows.push(self.choice_row(
-            ChoiceRow {
-                label: &t("Danmaku Intensity"),
-                key: "danmaku-intensity",
-                options: &intensity,
-            },
-            snapshot.danmaku.intensity,
-            theme,
-            cx,
-            |settings, value| settings.danmaku.intensity = value,
-        ));
-        rows.push(
-            self.number_row(
-                NumberRow::plain(
-                    &t("Speed factor"),
-                    "danmaku-speed-factor",
-                    snapshot.danmaku.speed_factor,
-                    0.25,
-                    3.0,
-                    0.25,
-                )
-                .decimals(2),
-                theme,
-                cx,
-                |settings, value| settings.danmaku.speed_factor = value,
-            ),
-        );
-        rows.push(
-            self.number_row(
-                NumberRow::plain(
-                    &t("Font Size"),
-                    "danmaku-font-size",
-                    snapshot.danmaku.font_size,
-                    8.0,
-                    96.0,
-                    2.0,
-                )
-                .decimals(1),
-                theme,
-                cx,
-                |settings, value| settings.danmaku.font_size = value,
-            ),
-        );
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Font Weight"),
-                "danmaku-font-weight",
-                snapshot.danmaku.font_weight,
-                0.0,
-                11.0,
-                1.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.danmaku.font_weight = value,
-        ));
-        rows.push(
-            self.number_row(
-                NumberRow::plain(
-                    &t("Spacing"),
-                    "danmaku-spacing-factor",
-                    snapshot.danmaku.spacing_factor,
-                    0.5,
-                    3.0,
-                    0.1,
-                )
-                .decimals(1),
-                theme,
-                cx,
-                |settings, value| settings.danmaku.spacing_factor = value,
-            ),
-        );
-        rows.push(
-            self.number_row(
-                NumberRow::plain(
-                    &t("Outline size"),
-                    "danmaku-outline-size",
-                    snapshot.danmaku.outline_size,
-                    0.0,
-                    8.0,
-                    0.5,
-                )
-                .decimals(1),
-                theme,
-                cx,
-                |settings, value| settings.danmaku.outline_size = value,
-            ),
-        );
-        rows.push(
-            self.number_row(
-                NumberRow::plain(
-                    &t("Shadow Offset"),
-                    "danmaku-shadow-offset",
-                    snapshot.danmaku.shadow_offset,
-                    0.0,
-                    8.0,
-                    0.5,
-                )
-                .decimals(1),
-                theme,
-                cx,
-                |settings, value| settings.danmaku.shadow_offset = value,
-            ),
-        );
-
-        Self::section(
-            t("Danmaku"),
-            Some(t(
-                "The legacy danmaku opacity is kept from the GTK build; the renderer uses the other one.",
-            )),
-            rows,
-            theme,
-        )
-    }
-
-    fn network_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
-        };
-        let snapshot = settings.settings();
-        let mut rows = vec![self.text_row(TEXT_PROXY, t("Proxy"), &snapshot.network.proxy, theme)];
-        rows.push(self.number_row(
-            NumberRow::plain(
-                &t("Threads"),
-                "network-threads",
-                f64::from(snapshot.network.threads),
-                1.0,
-                64.0,
-                1.0,
-            ),
-            theme,
-            cx,
-            |settings, value| settings.network.threads = value.round() as i32,
-        ));
-        rows.push(self.text_row(
-            TEXT_PREFERRED_SERVER,
-            t("Preferred server"),
-            &snapshot.network.preferred_server,
-            theme,
-        ));
-        rows.push(self.toggle_row(
-            &t("Auto Select Last Server"),
-            "auto-select-server",
-            snapshot.network.auto_select_server,
-            theme,
-            cx,
-            |settings, value| settings.network.auto_select_server = value,
-        ));
-
-        Self::section(
+        groups.push(Self::group(
             t("Network"),
-            Some(t(
-                "The proxy takes effect the next time a server is connected.",
-            )),
-            rows,
+            None,
+            None,
+            vec![
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Threads"),
+                        "network-threads",
+                        f64::from(snapshot.network.threads),
+                        1.0,
+                        16.0,
+                        1.0,
+                    )
+                    .subtitle(&t(
+                        "Excessive thread counts may exhaust the system's connection pool",
+                    )),
+                    theme,
+                    cx,
+                    |settings, value| settings.network.threads = value.round() as i32,
+                ),
+            ],
             theme,
-        )
+        ));
+
+        // GPUI-only controls follow the GTK groups, rather than changing the
+        // order of the General page's original preferences.
+        groups.push(Self::group(
+            t("Additional Settings"),
+            None,
+            None,
+            vec![
+                self.toggle_row(
+                    &t("Resume from the last position"),
+                    None,
+                    "use-resume",
+                    snapshot.playback.resume,
+                    theme,
+                    cx,
+                    |settings, value| settings.playback.resume = value,
+                ),
+                self.choice_row(
+                    ChoiceRow {
+                        label: &t("When the video ends"),
+                        subtitle: None,
+                        key: "action-after-end",
+                        options: &action_after_end,
+                    },
+                    snapshot.playback.action_after_video_end,
+                    theme,
+                    cx,
+                    |settings, value| settings.playback.action_after_video_end = value,
+                ),
+                self.toggle_row(
+                    &t("Report playback progress"),
+                    None,
+                    "progress-enabled",
+                    snapshot.playback.progress_enabled,
+                    theme,
+                    cx,
+                    |settings, value| settings.playback.progress_enabled = value,
+                ),
+                self.toggle_row(
+                    &t("Show the Daily Recommend row"),
+                    None,
+                    "daily-recommend",
+                    snapshot.library.daily_recommend,
+                    theme,
+                    cx,
+                    |settings, value| settings.library.daily_recommend = value,
+                ),
+                self.choice_row(
+                    ChoiceRow {
+                        label: &t("Sort by"),
+                        subtitle: None,
+                        key: "sort-by",
+                        options: &sort_by,
+                    },
+                    snapshot.library.list_sort_by,
+                    theme,
+                    cx,
+                    |settings, value| settings.library.list_sort_by = value,
+                ),
+                self.choice_row(
+                    ChoiceRow {
+                        label: &t("Sort order"),
+                        subtitle: None,
+                        key: "sort-order",
+                        options: &sort_order,
+                    },
+                    snapshot.library.list_sort_order,
+                    theme,
+                    cx,
+                    |settings, value| settings.library.list_sort_order = value,
+                ),
+                self.text_row(TEXT_PROXY, t("Proxy"), &snapshot.network.proxy, theme),
+                self.text_row(
+                    TEXT_PREFERRED_SERVER,
+                    t("Preferred server"),
+                    &snapshot.network.preferred_server,
+                    theme,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Theme"),
+                        subtitle: None,
+                        key: "theme",
+                        options: &theme_modes,
+                    },
+                    snapshot.theme.mode,
+                    theme,
+                    cx,
+                    |settings, value| settings.theme.mode = value,
+                ),
+                self.toggle_row(
+                    &t("Auto Select Last Server"),
+                    None,
+                    "auto-select-server",
+                    snapshot.network.auto_select_server,
+                    theme,
+                    cx,
+                    |settings, value| settings.network.auto_select_server = value,
+                ),
+                self.toggle_row(
+                    &t("Draw the window titlebar"),
+                    Some(&t("Takes effect the next time the window opens")),
+                    "client-side-decorations",
+                    snapshot.window.client_side_decorations,
+                    theme,
+                    cx,
+                    |settings, value| settings.window.client_side_decorations = value,
+                ),
+            ],
+            theme,
+        ));
+
+        // Cache: the GTK row cleared the cover-image cache on disk. This build
+        // decodes covers in memory and keeps no file cache, so the row is shown
+        // disabled rather than pretending to clear something.
+        groups.push(Self::group(
+            t("Cache"),
+            None,
+            None,
+            vec![
+                Self::labelled_row(
+                    &t("Clear Cache"),
+                    Some(&t(
+                        "Cover images are kept in memory by the renderer; there is no on-disk cache in this build.",
+                    )),
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_disabled)
+                        .child("🗑")
+                        .into_any_element(),
+                    theme,
+                )
+                .into_any_element(),
+            ],
+            theme,
+        ));
+
+        groups.push(Self::group(
+            t("Others"),
+            None,
+            None,
+            vec![self.action_row(
+                "preferred-version-row",
+                &t("Preferred Video Version"),
+                Some(&self.descriptor_summary(&settings)),
+                None,
+                theme,
+                cx,
+                |view, cx| {
+                    view.version_open = true;
+                    cx.notify();
+                },
+            )],
+            theme,
+        ));
+
+        groups
     }
 
-    fn accounts_section(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// A one-line summary of the stored descriptor list, for the action row that
+    /// opens the subpage.
+    fn descriptor_summary(&self, settings: &SettingsHandle) -> String {
+        let list = Self::descriptors(settings);
+        if list.is_empty() {
+            return t("No Descriptors");
+        }
+        list.iter()
+            .map(|entry| entry.content.clone())
+            .collect::<Vec<_>>()
+            .join(" › ")
+    }
+
+    fn account_page(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(settings) = self.settings.clone() else {
-            return div().into_any_element();
+            return Vec::new();
         };
         let count = saved_account_count(&settings.settings());
         // `tn` picks the plural form; the placeholder is substituted after
-        // translation, which is the whole reason the msgids carry one. There is no
-        // `tn_fmt` helper, and passing a translated string to `t_fmt` would look
-        // its result up as a msgid, so the substitution is explicit.
+        // translation, which is the whole reason the msgids carry one.
         let summary = tn(
             "{count} saved account",
             "{count} saved accounts",
@@ -1764,51 +1992,981 @@ impl AppSettingsView {
         )
         .replace("{count}", &count.to_string());
 
-        let mut rows: Vec<AnyElement> = vec![
-            div()
-                .text_sm()
-                .text_color(theme.text)
-                .child(SharedString::from(summary))
+        let mut groups = Vec::new();
+        groups.push(Self::group(
+            t("Accounts"),
+            None,
+            None,
+            vec![
+                Self::labelled_row(
+                    &t("Saved Accounts"),
+                    None,
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(summary))
+                        .into_any_element(),
+                    theme,
+                )
                 .into_any_element(),
-        ];
+                {
+                    let mut buttons = div().flex().flex_row().gap_2();
+                    if let Some(nav) = self.nav.clone() {
+                        let servers = nav.clone();
+                        let account = nav.clone();
+                        buttons = buttons
+                            .child(widgets::primary_button(
+                                "settings-open-servers",
+                                t("Servers"),
+                                theme,
+                                cx.listener(move |_view, _, _, cx| {
+                                    servers.go(Route::Servers, cx);
+                                }),
+                            ))
+                            .child(widgets::ghost_button(
+                                "settings-open-account",
+                                t("Account"),
+                                theme,
+                                cx.listener(move |_view, _, _, cx| {
+                                    account.go(Route::AccountSettings, cx);
+                                }),
+                            ));
+                    } else {
+                        buttons = buttons.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(t("Open Servers from the sidebar to manage accounts.")),
+                        );
+                    }
+                    Self::labelled_row(
+                        &t("Manage"),
+                        Some(&t(
+                            "Sign in, change the password and sign out on the account screen.",
+                        )),
+                        buttons.into_any_element(),
+                        theme,
+                    )
+                    .into_any_element()
+                },
+            ],
+            theme,
+        ));
+        groups
+    }
 
-        if let Some(nav) = self.nav.clone() {
-            let servers = nav.clone();
-            let account = nav.clone();
-            rows.push(
+    fn media_page(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(settings) = self.settings.clone() else {
+            return Vec::new();
+        };
+        let snapshot = settings.settings();
+        let repeat = repeat_mode_options();
+        let repeat_value = repeat_token(&snapshot.playback.music_repeat_mode);
+        let hwdec = hwdec_options();
+        let scale = video_scale_options();
+        let channel = audio_channel_options();
+        let audio_language = language_options();
+        let renderer = renderer_options();
+        let intensity = danmaku_intensity_options();
+        let justify = justify_options();
+        let border_style = border_style_options();
+
+        let mut groups = Vec::new();
+
+        groups.push(Self::group(
+            t("Music Player"),
+            None,
+            None,
+            vec![self.combo_row(
+                ChoiceRow {
+                    label: &t("Repeat Mode"),
+                    subtitle: None,
+                    key: "music-repeat",
+                    options: &repeat,
+                },
+                repeat_value,
+                theme,
+                cx,
+                |settings, value: &'static str| {
+                    settings.playback.music_repeat_mode = value.to_string()
+                },
+            )],
+            theme,
+        ));
+
+        groups.push(Self::group(
+            t("Video Player"),
+            Some(t("Requires restart")),
+            None,
+            vec![
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Hardware decoding"),
+                        subtitle: None,
+                        key: "hwdec",
+                        options: &hwdec,
+                    },
+                    snapshot.video.effective_hwdec(),
+                    theme,
+                    cx,
+                    |settings, value| set_hwdec(settings, value),
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Video Upscale"),
+                        subtitle: None,
+                        key: "scale",
+                        options: &scale,
+                    },
+                    snapshot.video.scale,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.scale = value,
+                ),
+                self.toggle_row(
+                    &t("Video Deband"),
+                    None,
+                    "deband",
+                    snapshot.video.deband,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.deband = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Cache size (MiB)"),
+                        "cache-size",
+                        f64::from(snapshot.video.cache_size),
+                        0.0,
+                        10240.0,
+                        50.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.video.cache_size = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Cache time (seconds)"),
+                        "cache-time",
+                        f64::from(snapshot.video.cache_time),
+                        0.0,
+                        3600.0,
+                        10.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.video.cache_time = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Seek forward step (seconds)"),
+                        "seek-forward",
+                        f64::from(snapshot.video.seek_forward_step),
+                        1.0,
+                        600.0,
+                        1.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.video.seek_forward_step = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Seek backward step (seconds)"),
+                        "seek-backward",
+                        f64::from(snapshot.video.seek_backward_step),
+                        1.0,
+                        600.0,
+                        1.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.video.seek_backward_step = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Default volume"),
+                        "default-volume",
+                        f64::from(snapshot.video.default_volume),
+                        0.0,
+                        100.0,
+                        5.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.video.default_volume = value.round() as i32,
+                ),
+                self.toggle_row(
+                    &t("Force stereo output"),
+                    None,
+                    "force-stereo",
+                    snapshot.video.force_stereo,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.force_stereo = value,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Audio channel"),
+                        subtitle: None,
+                        key: "audio-channel",
+                        options: &channel,
+                    },
+                    snapshot.video.audio_channel,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.audio_channel = value,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Preferred Audio Language"),
+                        subtitle: None,
+                        key: "audio-preferred-lang-media",
+                        options: &audio_language,
+                    },
+                    snapshot.video.audio_preferred_lang,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.audio_preferred_lang = value,
+                ),
+                self.toggle_row(
+                    &t("Show the buffer speed label"),
+                    None,
+                    "show-buffer-speed",
+                    snapshot.video.show_buffer_speed,
+                    theme,
+                    cx,
+                    |settings, value| settings.video.show_buffer_speed = value,
+                ),
+            ],
+            theme,
+        ));
+
+        // GPU Context: radio rows, as the `GtkCheckButton` group was built.
+        let mut renderer_rows = Vec::new();
+        for (option_key, label, value) in renderer.iter() {
+            let selected = *value == snapshot.video.renderer;
+            let value = *value;
+            renderer_rows.push(self.radio_row(
+                label,
+                None,
+                "renderer",
+                option_key,
+                selected,
+                theme,
+                cx,
+                move |settings| settings.video.renderer = value,
+            ));
+        }
+        groups.push(Self::group(
+            t("GPU Context"),
+            None,
+            None,
+            renderer_rows,
+            theme,
+        ));
+
+        groups.push(Self::group(
+            t("HDR (Experimental)"),
+            None,
+            None,
+            vec![self.toggle_row(
+                &t("Rec. 2100"),
+                None,
+                "rec2100-pq",
+                snapshot.video.rec2100_pq_enabled,
+                theme,
+                cx,
+                |settings, value| settings.video.rec2100_pq_enabled = value,
+            )],
+            theme,
+        ));
+
+        groups.push(Self::group(
+            t("Subtitles"),
+            None,
+            None,
+            vec![
+                self.toggle_row(
+                    &t("Bold"),
+                    None,
+                    "subtitle-bold",
+                    snapshot.subtitle.bold,
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.bold = value,
+                ),
+                self.toggle_row(
+                    &t("Italic"),
+                    None,
+                    "subtitle-italic",
+                    snapshot.subtitle.italic,
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.italic = value,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Justification"),
+                        subtitle: None,
+                        key: "subtitle-justify",
+                        options: &justify,
+                    },
+                    snapshot.subtitle.justify,
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.justify = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Position"),
+                        "subtitle-position",
+                        f64::from(snapshot.subtitle.position),
+                        0.0,
+                        150.0,
+                        5.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.position = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Subtitle Text Size"),
+                        "subtitle-size",
+                        f64::from(snapshot.subtitle.size),
+                        8.0,
+                        128.0,
+                        2.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.size = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Subtitle Text Scale"),
+                        "subtitle-scale",
+                        snapshot.subtitle.scale,
+                        0.5,
+                        3.0,
+                        0.05,
+                    )
+                    .decimals(2),
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.scale = value,
+                ),
+                self.text_row(
+                    TEXT_SUBTITLE_FONT,
+                    t("Font family"),
+                    &snapshot.subtitle.font,
+                    theme,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Border Style"),
+                        subtitle: None,
+                        key: "subtitle-border-style",
+                        options: &border_style,
+                    },
+                    snapshot.subtitle.border_style,
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.border_style = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Border Size"),
+                        "subtitle-border-size",
+                        f64::from(snapshot.subtitle.border_size),
+                        0.0,
+                        20.0,
+                        1.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.border_size = value.round() as i32,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Shadow Offset"),
+                        "subtitle-shadow-offset",
+                        f64::from(snapshot.subtitle.shadow_offset),
+                        0.0,
+                        20.0,
+                        1.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.shadow_offset = value.round() as i32,
+                ),
+                self.toggle_row(
+                    &t("Stretch Image Subtitles to Screen"),
+                    None,
+                    "subtitle-stretch-image-subs",
+                    snapshot.subtitle.stretch_image_subs_to_screen,
+                    theme,
+                    cx,
+                    |settings, value| settings.subtitle.stretch_image_subs_to_screen = value,
+                ),
+                self.text_row(
+                    TEXT_SUBTITLE_TEXT_COLOR,
+                    t("Subtitle Color"),
+                    &snapshot.subtitle.text_color,
+                    theme,
+                ),
+                self.text_row(
+                    TEXT_SUBTITLE_BORDER_COLOR,
+                    t("Border Color"),
+                    &snapshot.subtitle.border_color,
+                    theme,
+                ),
+                self.text_row(
+                    TEXT_SUBTITLE_BACKGROUND_COLOR,
+                    t("Background Color"),
+                    &snapshot.subtitle.background_color,
+                    theme,
+                ),
+            ],
+            theme,
+        ));
+
+        groups.push(Self::group(
+            t("Danmaku"),
+            Some(t(
+                "The legacy danmaku opacity is kept from the GTK build; the renderer uses the other one.",
+            )),
+            None,
+            vec![
+                self.toggle_row(
+                    &t("Show danmaku"),
+                    None,
+                    "danmaku-enabled",
+                    snapshot.danmaku.enabled,
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.enabled = value,
+                ),
+                self.number_row(
+                    NumberRow::percent(
+                        &t("Danmaku opacity (%)"),
+                        "danmaku-opacity",
+                        snapshot.danmaku.mpv_opacity,
+                        5.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.mpv_opacity = value,
+                ),
+                self.number_row(
+                    NumberRow::percent(
+                        &t("Legacy danmaku opacity (%)"),
+                        "danmaku-legacy-opacity",
+                        snapshot.danmaku.opacity,
+                        5.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.opacity = value,
+                ),
+                self.combo_row(
+                    ChoiceRow {
+                        label: &t("Danmaku Intensity"),
+                        subtitle: None,
+                        key: "danmaku-intensity",
+                        options: &intensity,
+                    },
+                    snapshot.danmaku.intensity,
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.intensity = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Speed factor"),
+                        "danmaku-speed-factor",
+                        snapshot.danmaku.speed_factor,
+                        0.25,
+                        3.0,
+                        0.25,
+                    )
+                    .decimals(2),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.speed_factor = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Font Size"),
+                        "danmaku-font-size",
+                        snapshot.danmaku.font_size,
+                        8.0,
+                        96.0,
+                        2.0,
+                    )
+                    .decimals(1),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.font_size = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Font Weight"),
+                        "danmaku-font-weight",
+                        snapshot.danmaku.font_weight,
+                        0.0,
+                        11.0,
+                        1.0,
+                    ),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.font_weight = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Spacing"),
+                        "danmaku-spacing-factor",
+                        snapshot.danmaku.spacing_factor,
+                        0.5,
+                        3.0,
+                        0.1,
+                    )
+                    .decimals(1),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.spacing_factor = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Outline size"),
+                        "danmaku-outline-size",
+                        snapshot.danmaku.outline_size,
+                        0.0,
+                        8.0,
+                        0.5,
+                    )
+                    .decimals(1),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.outline_size = value,
+                ),
+                self.number_row(
+                    NumberRow::plain(
+                        &t("Shadow Offset"),
+                        "danmaku-shadow-offset",
+                        snapshot.danmaku.shadow_offset,
+                        0.0,
+                        8.0,
+                        0.5,
+                    )
+                    .decimals(1),
+                    theme,
+                    cx,
+                    |settings, value| settings.danmaku.shadow_offset = value,
+                ),
+            ],
+            theme,
+        ));
+
+        groups
+    }
+
+    /// The `AdwNavigationPage` the Others group opens: a Back header, the
+    /// descriptor list, and the entry that adds or edits one.
+    fn version_page(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(settings) = self.settings.clone() else {
+            return Vec::new();
+        };
+        let list = Self::descriptors(&settings);
+        let editing = self.descriptor_editing;
+
+        let mut groups = Vec::new();
+        groups.push(Self::group(
+            t("Preferred Video Version"),
+            Some(t(
+                "Weight is ordered from high to low, until a specific version is matched, or the highest matching version is obtained before clearing the match list",
+            )),
+            Some(
+                Self::icon_button("preferred-version-add", "＋", theme, cx, |view, cx| {
+                    view.descriptor_editing = None;
+                    view.descriptors_error = None;
+                    if let Some(input) = &view.descriptor_input {
+                        input.update(cx, |input, cx| input.set_text("", cx));
+                    }
+                    cx.notify();
+                }),
+            ),
+            vec![
+                self.action_row(
+                    "preferred-version-add-row",
+                    &t("Add a descriptor"),
+                    Some(&t("This will use exact matching to obtain a list")),
+                    Some(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_muted)
+                            .child("＋")
+                            .into_any_element(),
+                    ),
+                    theme,
+                    cx,
+                    |view, cx| {
+                        view.descriptor_editing = None;
+                        view.descriptors_error = None;
+                        if let Some(input) = &view.descriptor_input {
+                            input.update(cx, |input, cx| input.set_text("", cx));
+                        }
+                        cx.notify();
+                    },
+                ),
+            ],
+            theme,
+        ));
+        // The list's own header carries the count, as the GTK group's title did.
+        let count_label = list.len().to_string();
+
+        // One row per descriptor: the content, its type, and the edit/remove
+        // buttons the GTK list rows revealed on selection.
+        let mut descriptor_rows = Vec::new();
+        if list.is_empty() {
+            descriptor_rows.push(
+                Self::labelled_row(
+                    &t("No Descriptors"),
+                    Some(&t("Add one below to prefer a video version.")),
+                    div().into_any_element(),
+                    theme,
+                )
+                .into_any_element(),
+            );
+        }
+        for (index, entry) in list.iter().enumerate() {
+            let is_editing = editing == Some(index);
+            let mut buttons = div().flex().flex_row().items_center().gap_1();
+            buttons = buttons.child(Self::icon_button(
+                SharedString::from(format!("descriptor-edit-{index}")),
+                "✎",
+                theme,
+                cx,
+                move |view, cx| view.edit_descriptor(index, cx),
+            ));
+            buttons = buttons.child(Self::icon_button(
+                SharedString::from(format!("descriptor-remove-{index}")),
+                "🗑",
+                theme,
+                cx,
+                move |view, cx| view.remove_descriptor(index, cx),
+            ));
+            descriptor_rows.push(
                 div()
                     .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(widgets::primary_button(
-                        "settings-open-servers",
-                        t("Servers"),
+                    .flex_col()
+                    .w_full()
+                    .when(is_editing, |this| this.bg(theme.selected_overlay))
+                    .child(Self::labelled_row(
+                        &entry.content,
+                        Some(&format!(
+                            "{}",
+                            DescriptorKind::from_token(Some(entry.type_.as_str())).label()
+                        )),
+                        buttons.into_any_element(),
                         theme,
-                        cx.listener(move |_view, _, _, cx| {
-                            servers.go(Route::Servers, cx);
-                        }),
                     ))
-                    .child(widgets::ghost_button(
-                        "settings-open-account",
-                        t("Account"),
-                        theme,
-                        cx.listener(move |_view, _, _, cx| {
-                            account.go(Route::AccountSettings, cx);
-                        }),
-                    ))
-                    .into_any_element(),
-            );
-        } else {
-            rows.push(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(t("Open Servers from the sidebar to manage accounts."))
                     .into_any_element(),
             );
         }
+        groups.push(Self::group(
+            format!("{} · {count_label}", t("Descriptors")),
+            Some(t("It is recommended to set no more than 3 lines")),
+            None,
+            descriptor_rows,
+            theme,
+        ));
 
-        Self::section(t("Accounts"), None, rows, theme)
+        // The add/edit form: type, descriptor, and the Add or Save button.
+        let mut chips = div()
+            .flex()
+            .flex_row()
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border);
+        for (option_key, kind) in [
+            ("string", DescriptorKind::String),
+            ("regex", DescriptorKind::Regex),
+        ] {
+            let selected = self.descriptor_kind == kind;
+            chips = chips.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "descriptor-type-{option_key}"
+                    )))
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(selected, |this| {
+                        this.bg(theme.selected_overlay).text_color(theme.text)
+                    })
+                    .when(!selected, |this| {
+                        this.text_color(theme.text_muted).hover({
+                            let hover = theme.surface_hover;
+                            move |style| style.bg(hover)
+                        })
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.descriptor_kind = kind;
+                        cx.notify();
+                    }))
+                    .child(kind.label()),
+            );
+        }
+        let type_row = Self::labelled_row(
+            &t("Descriptor Type"),
+            Some(&t("This will use exact matching to obtain a list")),
+            chips.into_any_element(),
+            theme,
+        );
+        let entry = self.descriptor_input.clone();
+        let mut form_rows: Vec<AnyElement> = vec![type_row.into_any_element()];
+        form_rows.push(
+            Self::labelled_row(
+                &t("Descriptor"),
+                Some(&t("Descriptor should not be too long")),
+                entry
+                    .map(|input| {
+                        div()
+                            .w(px(FIELD_WIDTH))
+                            .flex_none()
+                            .child(input)
+                            .into_any_element()
+                    })
+                    .unwrap_or_else(|| div().into_any_element()),
+                theme,
+            )
+            .into_any_element(),
+        );
+        if let Some(error) = &self.descriptors_error {
+            form_rows.push(
+                div()
+                    .px(px(SPACE_3))
+                    .pb(px(SPACE_2))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(SharedString::from(error.clone()))
+                    .into_any_element(),
+            );
+        }
+        let mut actions = div().flex().flex_row().items_center().gap_2();
+        let commit_label = if editing.is_some() {
+            t("Save")
+        } else {
+            t("Add")
+        };
+        // The entry commits on Enter as well; the button is the discoverable path
+        // and, unlike Enter, works when the field is not focused.
+        actions = actions.child(widgets::primary_button(
+            "descriptor-commit",
+            commit_label,
+            theme,
+            cx.listener(|view, _, _, cx| {
+                let text = view
+                    .descriptor_input
+                    .as_ref()
+                    .map(|input| input.read(cx).text())
+                    .unwrap_or_default();
+                view.commit_descriptor(text, cx);
+            }),
+        ));
+        if editing.is_some() {
+            actions = actions.child(widgets::ghost_button(
+                "descriptor-cancel",
+                t("Cancel"),
+                theme,
+                cx.listener(|view, _, _, cx| {
+                    view.descriptor_editing = None;
+                    view.descriptors_error = None;
+                    if let Some(input) = &view.descriptor_input {
+                        input.update(cx, |input, cx| input.set_text("", cx));
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        form_rows.push(
+            Self::labelled_row(&t("Add"), None, actions.into_any_element(), theme)
+                .into_any_element(),
+        );
+        groups.push(Self::group(
+            if editing.is_some() {
+                t("Edit descriptor")
+            } else {
+                t("Add a descriptor")
+            },
+            None,
+            None,
+            form_rows,
+            theme,
+        ));
+
+        groups
+    }
+
+    /// Translated names indexed by GTK's preferences search, grouped in the
+    /// same order as the rendered preference groups. Keeping this as msgids (and
+    /// translating at runtime) is important: searching in a non-English locale
+    /// must use what is actually visible, not an English keyword alias.
+    fn searchable_groups(page: Page) -> Vec<Vec<String>> {
+        let groups: &[&[&str]] = match page {
+            Page::General => &[
+                &[
+                    "Preferred Language",
+                    "Preferred Audio Language",
+                    "Preferred Subtitle Language",
+                ],
+                &["Playback", "Automatically Skip Intros and Outros"],
+                &[
+                    "Appearance",
+                    "Use Custom Accent Color",
+                    "Accent Color",
+                    "Hide Sidebar",
+                    "Text Display",
+                    "Card Style",
+                ],
+                &[
+                    "Home Page",
+                    "Refresh when returning to home page",
+                    "Merge Continue Watching and Next Up",
+                ],
+                &["Background", "Background Picture", "Opacity", "Blur Radius"],
+                &["Network", "Threads"],
+                &[
+                    "Additional Settings",
+                    "Resume from the last position",
+                    "When the video ends",
+                    "Report playback progress",
+                    "Show the Daily Recommend row",
+                    "Sort by",
+                    "Sort order",
+                    "Proxy",
+                    "Preferred server",
+                    "Theme",
+                    "Auto Select Last Server",
+                    "Draw the window titlebar",
+                ],
+                &["Cache", "Clear Cache"],
+                &["Others", "Preferred Video Version"],
+            ],
+            Page::Account => &[&[
+                "Accounts",
+                "Saved Accounts",
+                "Server",
+                "Change Password",
+                "Avatar",
+            ]],
+            Page::Media => &[
+                &["Music Player", "Repeat Mode"],
+                &[
+                    "Video Player",
+                    "Hardware decoding",
+                    "Audio Channel",
+                    "Video Scale",
+                ],
+                &[
+                    "GPU Context",
+                    "Automatic",
+                    "Vulkan + dmabuf",
+                    "OpenGL/EGL + dmabuf",
+                    "Shared memory (wlshm)",
+                ],
+                &["HDR (Experimental)", "Rec. 2100"],
+                &[
+                    "Subtitles",
+                    "Bold",
+                    "Subtitle Text Font",
+                    "Subtitle Text Color",
+                    "Subtitle Border Color",
+                    "Subtitle Background Color",
+                ],
+                &["Danmaku", "Show danmaku", "Opacity", "Intensity"],
+            ],
+        };
+        groups
+            .iter()
+            .map(|group| group.iter().map(|name| t(*name)).collect())
+            .collect()
+    }
+
+    fn words_match(&self, names: &[String]) -> bool {
+        if self.search_query.is_empty() {
+            return true;
+        }
+        let haystack = names.join(" ").to_lowercase();
+        self.search_query
+            .split_whitespace()
+            .all(|word| haystack.contains(word))
+    }
+
+    fn page_matches_search(&self, page: Page) -> bool {
+        self.search_query.is_empty()
+            || Self::searchable_groups(page)
+                .iter()
+                .any(|group| self.words_match(group))
+            || self.words_match(&[page.label()])
+    }
+
+    /// The compact page switcher in `AdwPreferencesWindow`'s header bar.
+    fn page_tabs(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(px(9.0))
+            .bg(theme.surface);
+
+        for page in Page::ALL {
+            if !self.page_matches_search(page) {
+                continue;
+            }
+            let selected = self.page == page && !self.version_open;
+            tabs = tabs.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "settings-page-{}",
+                        page.key()
+                    )))
+                    .px_4()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(selected, |this| {
+                        this.bg(theme.surface_raised).text_color(theme.text)
+                    })
+                    .when(!selected, |this| {
+                        this.text_color(theme.text_muted).hover({
+                            let hover = theme.surface_hover;
+                            move |style| style.bg(hover)
+                        })
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.page = page;
+                        view.version_open = false;
+                        view.open_combo = None;
+                        view.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(page.icon())
+                    .child(page.label()),
+            );
+        }
+        tabs.into_any_element()
     }
 
     /// Starts the settings watch loop, once.
@@ -1823,12 +2981,36 @@ impl AppSettingsView {
         let Some(mut changes) = self.changes.clone() else {
             return;
         };
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
         self.watching = true;
         cx.spawn(async move |this, cx| {
             // The receiver already holds the current value; the first `changed`
             // waits for the next write, which is what avoids a repaint loop.
             while changes.changed().await.is_ok() {
-                if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                let stored = settings.settings();
+                let fingerprint = (
+                    stored.library.merge_resume_and_next_up,
+                    stored.library.is_refresh,
+                    stored.network.preferred_server.clone(),
+                );
+                if this
+                    .update(cx, |view, cx| {
+                        if view
+                            .cache_settings
+                            .as_ref()
+                            .is_some_and(|previous| previous != &fingerprint)
+                        {
+                            if let Some(nav) = &view.nav {
+                                nav.session().cache().clear();
+                            }
+                        }
+                        view.cache_settings = Some(fingerprint);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1839,15 +3021,17 @@ impl AppSettingsView {
 
 impl Render for AppSettingsView {
     // `Render::render` is declared to return `impl IntoElement`; naming a
-    // concrete type here would be a different signature, which clippy flags. The
-    // scroll container is a `Stateful<Div>`, so it is the right shape anyway.
+    // concrete type here would be a different signature, which clippy flags.
     #[allow(refining_impl_trait)]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe_repaint(cx));
+        }
         let theme = *Theme::current(cx);
 
         // The no-settings arm returns an element of a different type, so it goes
         // through `into_any_element` while the main arm stays concrete.
-        let Some(settings) = self.settings.clone() else {
+        let Some(_settings) = self.settings.clone() else {
             return div()
                 .flex()
                 .flex_col()
@@ -1863,46 +3047,171 @@ impl Render for AppSettingsView {
         self.ensure_text_fields(theme, cx);
         self.start_watching(cx);
 
-        let mut container = div()
-            .id("settings-scroll")
+        let has_results = Page::ALL
+            .into_iter()
+            .any(|page| self.page_matches_search(page));
+        let mut groups = if !has_results {
+            Vec::new()
+        } else if self.version_open {
+            self.version_page(theme, cx)
+        } else {
+            match self.page {
+                Page::General => self.general_page(theme, cx),
+                Page::Account => self.account_page(theme, cx),
+                Page::Media => self.media_page(theme, cx),
+            }
+        };
+        // Filter actual rendered groups, not merely the page tabs. A page-name
+        // match intentionally shows the whole page; a setting-name match keeps
+        // only the group containing that visible translated name.
+        if !self.search_query.is_empty()
+            && !self.words_match(&[self.page.label()])
+            && !self.version_open
+        {
+            let names = Self::searchable_groups(self.page);
+            let mut index = 0usize;
+            groups.retain(|_| {
+                let keep = names
+                    .get(index)
+                    .is_some_and(|group| self.words_match(group));
+                index += 1;
+                keep
+            });
+        }
+
+        let mut content = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(SPACE_6))
+            .w_full()
+            .max_w(px(GROUP_MAX_WIDTH))
+            .px(px(PAGE_GUTTER))
+            .py(px(SPACE_6));
+        if self.version_open {
+            content = content.child(widgets::ghost_button(
+                "preferred-version-back",
+                t("Back"),
+                theme,
+                cx.listener(|view, _, _, cx| {
+                    view.version_open = false;
+                    cx.notify();
+                }),
+            ));
+        }
+        if has_results {
+            content = content.children(groups);
+        } else {
+            content = content.child(widgets::empty_block(
+                &t("No settings match your search."),
+                theme,
+            ));
+        }
+
+        let nav = self.nav.clone();
+        let close = div()
+            .id("settings-close")
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded_full()
+            .bg(theme.surface_raised)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover({
+                let hover = theme.surface_hover;
+                move |style| style.bg(hover).text_color(theme.text)
+            })
+            .on_click(cx.listener(move |_view, _, _, cx| {
+                if let Some(nav) = &nav {
+                    nav.back(cx);
+                }
+            }))
+            .child("×");
+        let search_button = Self::icon_button(
+            "settings-search",
+            if self.search_open { "←" } else { "⌕" },
+            theme,
+            cx,
+            |view, cx| {
+                view.search_open = !view.search_open;
+                if !view.search_open {
+                    view.search_query.clear();
+                    if let Some(input) = &view.search_input {
+                        input.update(cx, |input, cx| input.set_text("", cx));
+                    }
+                }
+                cx.notify();
+            },
+        );
+        // Restore modal focus before detaching the search editor so another
+        // Escape can dismiss Preferences.
+        if self.search_open {
+            if self.search_parent.is_none() {
+                self.search_parent = window.focused(cx);
+                if let Some(input) = &self.search_input {
+                    window.focus(&gpui::Focusable::focus_handle(input, cx), cx);
+                }
+            }
+        } else if let Some(parent) = self.search_parent.take() {
+            window.focus(&parent, cx);
+        }
+        let center = if self.search_open {
+            self.search_input
+                .as_ref()
+                .map(|input| div().w(px(360.0)).child(input.clone()).into_any_element())
+                .unwrap_or_else(|| div().into_any_element())
+        } else {
+            self.page_tabs(theme, cx)
+        };
+        let header = div()
+            .h(px(56.0))
+            .flex_none()
+            .px_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().w(px(42.0)).child(search_button))
+            .child(div().flex_1().flex().justify_center().child(center))
+            .child(div().w(px(42.0)).flex().justify_end().child(close));
+
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
             .size_full()
-            .p_4()
-            .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child(t("Settings")))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(gettext_path_line(&settings)),
+                    .w(px(DIALOG_WIDTH))
+                    .max_w_full()
+                    .h(px(DIALOG_HEIGHT))
+                    .max_h_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background_secondary)
+                    .child(header)
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .justify_center()
+                            .child(content),
+                    ),
             )
-            .child(div().text_xs().text_color(theme.text_muted).child(t(
-                "Changes are saved immediately. Values with a field are applied when you press Enter.",
-            )))
-            .child(widgets::divider(theme));
-
-        container = container
-            .child(self.appearance_section(theme, cx))
-            .child(self.library_section(theme, cx))
-            .child(self.playback_section(theme, cx))
-            .child(self.video_section(theme, cx))
-            .child(self.subtitle_section(theme, cx))
-            .child(self.danmaku_section(theme, cx))
-            .child(self.network_section(theme, cx))
-            .child(self.accounts_section(theme, cx));
-
-        container.into_any_element()
+            .into_any_element()
     }
-}
-
-/// `settings.toml`'s path, so a user reporting a problem can find the file.
-fn gettext_path_line(settings: &SettingsHandle) -> SharedString {
-    SharedString::from(t_fmt(
-        "Stored at {path}",
-        &[("path", &settings.path().display().to_string())],
-    ))
 }
 
 /// How many usable accounts the settings document holds.
@@ -1942,7 +3251,6 @@ mod tests {
             TEXT_SUBTITLE_TEXT_COLOR,
             TEXT_SUBTITLE_BORDER_COLOR,
             TEXT_SUBTITLE_BACKGROUND_COLOR,
-            TEXT_VERSION_DESCRIPTORS,
             TEXT_PROXY,
             TEXT_PREFERRED_SERVER,
         ]
@@ -1957,6 +3265,43 @@ mod tests {
     // -----------------------------------------------------------------
     // Option tables: exhaustiveness over the real enum variants
     // -----------------------------------------------------------------
+
+    #[test]
+    fn search_uses_visible_translated_names_and_identifies_the_real_group() {
+        let groups = AppSettingsView::searchable_groups(Page::General);
+        assert_eq!(
+            groups.len(),
+            9,
+            "one search entry per rendered General group"
+        );
+
+        let mut view = AppSettingsView::new(None);
+        // Use the runtime-translated visible value itself, so this remains valid
+        // under any locale and catches regressions to an English keyword table.
+        view.search_query = groups[0][1].to_lowercase();
+        assert!(view.page_matches_search(Page::General));
+        assert!(view.words_match(&groups[0]));
+        assert_eq!(groups[5][0], t("Network"));
+        assert_eq!(groups[6][0], t("Additional Settings"));
+        for label in ["Proxy", "Sort by", "Report playback progress", "Theme"] {
+            view.search_query = t(label).to_lowercase();
+            assert!(view.words_match(&groups[6]), "{label}");
+        }
+        assert!(!view.words_match(&groups[1]));
+    }
+
+    #[test]
+    fn every_page_has_searchable_rendered_groups() {
+        assert_eq!(AppSettingsView::searchable_groups(Page::Account).len(), 1);
+        assert_eq!(AppSettingsView::searchable_groups(Page::Media).len(), 6);
+        for page in Page::ALL {
+            assert!(
+                AppSettingsView::searchable_groups(page)
+                    .iter()
+                    .all(|group| !group.is_empty() && group.iter().all(|name| !name.is_empty()))
+            );
+        }
+    }
 
     #[test]
     fn every_theme_mode_has_a_chip() {
@@ -2016,6 +3361,42 @@ mod tests {
             assert!(
                 scales.contains(&value),
                 "scale {value:?} must be selectable"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hwdec_row_tells_the_legacy_default_from_an_explicit_no() {
+        let mut settings = Settings::default();
+        // A new profile and a file upgraded from the GTK schema both store the
+        // old default `No`, but neither records a choice.
+        settings.video.hwdec = Hwdec::No;
+        assert!(!settings.video.hwdec_configured);
+        assert_eq!(settings.video.effective_hwdec(), Hwdec::AutoSafe);
+
+        // Choosing "None" in the row is an explicit request for software
+        // decoding, and the row records it.
+        set_hwdec(&mut settings, Hwdec::No);
+        assert!(settings.video.hwdec_configured);
+        assert_eq!(settings.video.effective_hwdec(), Hwdec::No);
+
+        // Choosing a hardware mode also records the choice, so a later launch
+        // does not reinterpret it as the old default.
+        set_hwdec(&mut settings, Hwdec::AutoSafe);
+        assert_eq!(settings.video.hwdec, Hwdec::AutoSafe);
+        assert!(settings.video.hwdec_configured);
+        assert_eq!(settings.video.effective_hwdec(), Hwdec::AutoSafe);
+
+        // The row offers every meaning of the stored value, so an explicit
+        // `No` is always reachable from the UI.
+        let offered: Vec<Hwdec> = hwdec_options()
+            .into_iter()
+            .map(|(_, _, value)| value)
+            .collect();
+        for value in [Hwdec::No, Hwdec::AutoSafe, Hwdec::Vaapi] {
+            assert!(
+                offered.contains(&value),
+                "hwdec {value:?} must be selectable"
             );
         }
     }
@@ -2376,18 +3757,29 @@ mod tests {
     }
 
     #[test]
-    fn the_descriptor_list_validation_rejects_anything_that_is_not_an_array() {
-        // Mirrors the check `commit_text` applies, so the rule is pinned without a
-        // rendered field.
-        for bad in ["", "{}", "1080p", "[", "[1,"] {
-            let ok = bad.starts_with('[') && serde_json::from_str::<serde_json::Value>(bad).is_ok();
-            assert!(!ok, "{bad:?} must be refused");
-        }
-        for good in ["[]", "[{}]", r#"[{"content":"x","type_":"Regex"}]"#] {
-            let ok =
-                good.starts_with('[') && serde_json::from_str::<serde_json::Value>(good).is_ok();
-            assert!(ok, "{good:?} must be accepted");
-        }
+    fn a_descriptor_entry_round_trips_in_the_shape_the_media_layer_reads() {
+        // `detail.rs` deserializes `content` plus `type_`; the editor must write
+        // exactly that, or the ranking silently stops matching.
+        let entry = Descriptor {
+            content: "1080p".to_string(),
+            type_: DescriptorKind::Regex.token().to_string(),
+        };
+        let json = serde_json::to_string(&vec![entry.clone()]).expect("a descriptor serializes");
+        assert_eq!(json, r#"[{"content":"1080p","type_":"Regex"}]"#);
+        let parsed: Vec<Descriptor> = serde_json::from_str(&json).expect("it parses back");
+        assert_eq!(parsed, vec![entry]);
+    }
+
+    #[test]
+    fn a_descriptor_without_a_type_reads_as_a_substring_match() {
+        // A GTK-era entry that omitted `type_` must still load, as `String`.
+        let parsed: Descriptor =
+            serde_json::from_str(r#"{"content":"1080p"}"#).expect("the field is defaulted");
+        assert_eq!(parsed.type_, "String");
+        assert_eq!(
+            DescriptorKind::from_token(Some(parsed.type_.as_str())),
+            DescriptorKind::String
+        );
     }
 
     #[test]
@@ -2477,11 +3869,11 @@ mod gpui_tests {
 
     #[gpui::test]
     fn a_frame_creates_every_text_field(cx: &mut TestAppContext) {
-        // Nine fields exist in the table; a frame must create all of them, or the
+        // Eight fields exist in the table; a frame must create all of them, or the
         // row that draws one logs a warning and shows nothing.
         let (_window, view) = frame(cx, Some(handle()));
         let created = cx.update(|cx| view.read(cx).text_fields.len());
-        assert_eq!(created, 9, "every text field must exist after one frame");
+        assert_eq!(created, 8, "every text field must exist after one frame");
     }
 
     #[gpui::test]
@@ -2536,7 +3928,7 @@ mod gpui_tests {
 
 /// The editability inventory, pinned.
 ///
-/// The schema has 77 keys. This module's docs claim 65 are editable and name the
+/// The schema has 79 keys. This module's docs claim 67 are editable and name the
 /// twelve that are not; a key added to the schema without a control here would
 /// make that sentence wrong, and a control that writes a key the docs call
 /// ineditable would make it contradictory. Both are checked below against an
@@ -2549,7 +3941,7 @@ mod inventory {
     /// Kept as literals because the point is to be auditable against
     /// `settings/schema.rs` by eye and by diff, not to be derived from the code
     /// that would then agree with itself.
-    const EDITABLE: [&str; 65] = [
+    const EDITABLE: [&str; 67] = [
         "theme.mode",
         "theme.accent_color",
         "theme.use_custom_accent_color",
@@ -2559,6 +3951,7 @@ mod inventory {
         "background.blur_enabled",
         "background.enabled",
         "window.is_overlay",
+        "window.client_side_decorations",
         "library.item_text_display",
         "library.item_card_style",
         "library.list_sort_by",
@@ -2573,6 +3966,9 @@ mod inventory {
         "playback.progress_enabled",
         "playback.music_repeat_mode",
         "video.hwdec",
+        // Written by the hwdec row alongside the value it describes: the schema's
+        // old `No` default and a user's explicit `No` must stay distinguishable.
+        "video.hwdec_configured",
         "video.renderer",
         "video.scale",
         "video.deband",
@@ -2649,10 +4045,10 @@ mod inventory {
             "a key is in both lists, or listed twice"
         );
         assert_eq!(
-            declared, 77,
-            "the schema has 77 keys; the inventory must account for every one"
+            declared, 79,
+            "the schema has 79 keys; the inventory must account for every one"
         );
-        assert_eq!(EDITABLE.len(), 65, "65 keys are editable");
+        assert_eq!(EDITABLE.len(), 67, "67 keys are editable");
         assert_eq!(NOT_EDITABLE.len(), 12, "12 keys deliberately are not");
     }
 

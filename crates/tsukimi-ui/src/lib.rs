@@ -11,6 +11,7 @@
 //! * [`media`] — the player, its transport state and the danmaku overlay.
 //! * [`mpris_host`] — the MPRIS bridge: publishes playback to the desktop and
 //!   forwards its controls back to the player.
+//! * [`perf`] — frame-rate counters, off unless `TSUKIMI_FRAME_STATS=1`.
 //!
 //! The feature modules are separate so each can be built and reviewed on its
 //! own; the window owns only the slots they render into.
@@ -20,6 +21,7 @@ pub mod http;
 pub mod library;
 pub mod media;
 pub mod mpris_host;
+pub mod perf;
 pub mod theme;
 pub mod window;
 

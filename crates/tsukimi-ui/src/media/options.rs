@@ -218,7 +218,7 @@ impl PlayerOptions {
         // module owns the *mapping*, not the engine's option set, and spelling out
         // ten fields would break every time `MpvOptions` grows one.
         let mut mpv = MpvOptions::default();
-        mpv.hwdec = hwdec(video.hwdec).to_string();
+        mpv.hwdec = hwdec(video.effective_hwdec()).to_string();
         mpv.audio_channels = audio_channels(video).to_string();
         mpv.subtitle_font_size = f64::from(subtitle.size.clamp(1, 9000));
         // The settings store a 0-100 start level, which is what `volume` means to
@@ -264,17 +264,28 @@ impl Default for PlayerOptions {
 
 /// `mpv-hwdec` to libmpv's `hwdec`.
 ///
-/// Every value here is a real mpv `hwdec` entry; `no` is what the software
-/// renderer needs and what an unrecognised stored value falls back to, because
-/// guessing a hardware backend is exactly the kind of guess that fails at the
-/// first frame.
+/// Every value here is a real mpv `hwdec` entry. `auto-safe` is the default: it
+/// picks a hardware decoder when one is usable and falls back to software
+/// otherwise, and mpv logs which of the two it chose (see
+/// `tsukimi-mpv`'s `hwdec-current` report). `no` is only ever requested by a
+/// user who turned hardware decoding off in Settings; the schema's old default
+/// `No` is raised by [`VideoSettings::effective_hwdec`] before it gets here.
+///
+/// `Vaapi` maps to `vaapi-copy`, not `vaapi`. This build consumes frames through
+/// `MPV_RENDER_API_TYPE_SW` (CONTRACT.md constraint 2), and plain `vaapi` wants
+/// the decoded surface to stay on the GPU for a hardware frame output. Without
+/// that output mpv falls back to software decoding, which is the opposite of
+/// what the user chose. `vaapi-copy` decodes on the VA-API engine and copies the
+/// frames back to system memory, which the software context can display.
 fn hwdec(setting: Hwdec) -> &'static str {
     match setting {
         Hwdec::No => "no",
         Hwdec::AutoSafe => "auto-safe",
-        Hwdec::Vaapi => "vaapi",
-        // One stale schema integer must not send a name mpv would reject.
-        Hwdec::Unrecognized(_) => "no",
+        Hwdec::Vaapi => "vaapi-copy",
+        // A value from a newer build is not a name mpv knows; prefer the
+        // safe hardware decoder rather than either rejecting it or silently
+        // pinning software decoding.
+        Hwdec::Unrecognized(_) => "auto-safe",
     }
 }
 
@@ -368,12 +379,17 @@ fn sub_border_style(setting: SubtitleBorderStyle) -> &'static str {
 /// write would be lost, leaving the previous colour on screen with no
 /// explanation. Alpha may be given as 0-255 or as 0.0-1.0, because the settings
 /// file's own defaults use both forms across keys.
-fn mpv_color(value: &str, fallback: (u8, u8, u8, u8)) -> String {
+///
+/// The advanced-settings page writes through this same function, so a colour
+/// chosen there and the same colour re-applied on the next start are byte for
+/// byte the property mpv received. The hex form is exact: a normalised
+/// `r/g/b/a` form rounds 8-bit channels through `f32` and loses the last step.
+pub(crate) fn mpv_color(value: &str, fallback: (u8, u8, u8, u8)) -> String {
     let (red, green, blue, alpha) = parse_color(value).unwrap_or(fallback);
     format!("#{alpha:02X}{red:02X}{green:02X}{blue:02X}")
 }
 
-fn parse_color(value: &str) -> Option<(u8, u8, u8, u8)> {
+pub(crate) fn parse_color(value: &str) -> Option<(u8, u8, u8, u8)> {
     let text = value.trim();
     let body = text
         .strip_prefix("rgba(")
@@ -524,31 +540,84 @@ mod tests {
             .map(|(_, value)| value)
     }
 
-    /// Every `Hwdec` variant, asserted one by one.
+    /// Every `Hwdec` variant, with both meanings of `No`, asserted one by one.
     ///
     /// Written as an exhaustive list rather than a loop over `ALL` because the
     /// point is that adding a variant to the schema must fail to compile here
-    /// until its mpv name is decided.
+    /// until its mpv name is decided. `hwdec_configured` is part of every case:
+    /// it is what separates an upgraded profile's old default `No` from a user
+    /// who explicitly turned hardware decoding off.
     #[test]
     fn every_hwdec_variant_has_an_mpv_name() {
         let cases = [
-            (Hwdec::No, "no"),
-            (Hwdec::AutoSafe, "auto-safe"),
-            (Hwdec::Vaapi, "vaapi"),
+            // A file upgraded from the GTK build: nobody chose this `No`.
+            (Hwdec::No, false, "auto-safe"),
+            // The user chose "None" in Settings.
+            (Hwdec::No, true, "no"),
+            (Hwdec::AutoSafe, false, "auto-safe"),
+            (Hwdec::AutoSafe, true, "auto-safe"),
+            // Plain `vaapi` needs a hardware frame output the software render
+            // context does not have; the copy-back decoder is the one that
+            // actually decodes in hardware here.
+            (Hwdec::Vaapi, false, "vaapi-copy"),
+            (Hwdec::Vaapi, true, "vaapi-copy"),
             // An integer from a newer build must not reach mpv as a bad name.
-            (Hwdec::Unrecognized(99), "no"),
+            (Hwdec::Unrecognized(99), false, "auto-safe"),
+            (Hwdec::Unrecognized(99), true, "auto-safe"),
         ];
-        for (setting, expected) in cases {
+        for (setting, configured, expected) in cases {
             let options = PlayerOptions::from_settings(
                 &VideoSettings {
                     hwdec: setting,
+                    hwdec_configured: configured,
                     ..VideoSettings::default()
                 },
                 &SubtitleSettings::default(),
                 true,
             );
-            assert_eq!(options.mpv.hwdec, expected, "hwdec {setting:?}");
+            assert_eq!(
+                options.mpv.hwdec, expected,
+                "hwdec {setting:?}, configured {configured}"
+            );
         }
+    }
+
+    #[test]
+    fn an_explicit_no_is_not_upgraded_to_auto_safe() {
+        let upgraded = VideoSettings {
+            hwdec: Hwdec::No,
+            hwdec_configured: false,
+            ..VideoSettings::default()
+        };
+        let disabled = VideoSettings {
+            hwdec: Hwdec::No,
+            hwdec_configured: true,
+            ..VideoSettings::default()
+        };
+
+        let upgraded = PlayerOptions::from_settings(&upgraded, &SubtitleSettings::default(), true);
+        let disabled = PlayerOptions::from_settings(&disabled, &SubtitleSettings::default(), true);
+
+        assert_eq!(upgraded.mpv.hwdec, "auto-safe");
+        assert_eq!(disabled.mpv.hwdec, "no");
+    }
+
+    #[test]
+    fn vaapi_uses_the_copy_back_decoder_for_the_software_context() {
+        let options = PlayerOptions::from_settings(
+            &VideoSettings {
+                hwdec: Hwdec::Vaapi,
+                hwdec_configured: true,
+                ..VideoSettings::default()
+            },
+            &SubtitleSettings::default(),
+            true,
+        );
+
+        assert_eq!(options.mpv.hwdec, "vaapi-copy");
+        // The reason for the copy-back variant: this player receives CPU frames.
+        assert_eq!(options.mpv.pixel_format, DEFAULT_PIXEL_FORMAT);
+        assert!(options.mpv.video);
     }
 
     #[test]
@@ -709,6 +778,36 @@ mod tests {
         assert_eq!(mpv_color("", (1, 2, 3, 4)), "#04010203");
         assert_eq!(mpv_color("rgb(300,0,0)", (1, 2, 3, 4)), "#04010203");
         assert_eq!(mpv_color("rgb(1,2)", (1, 2, 3, 4)), "#04010203");
+    }
+
+    /// A colour stepped on the player page and the same colour re-applied on the
+    /// next start must reach mpv as the same exact `#AARRGGBB`, including the
+    /// alpha boundaries the RGBA editor exposes.
+    #[test]
+    fn stepped_subtitle_colours_survive_the_startup_conversion() {
+        for (css, expected) in [
+            ("rgb(255,254,255)", "#FFFFFEFF"),
+            ("rgba(0,0,0,0)", "#00000000"),
+            ("rgba(0,0,0,0.0039216)", "#01000000"),
+            ("rgba(0,0,0,128)", "#80000000"),
+            ("rgb(0,0,0)", "#FF000000"),
+        ] {
+            let subtitle = SubtitleSettings {
+                text_color: css.into(),
+                background_color: css.into(),
+                ..SubtitleSettings::default()
+            };
+            let properties = properties_of(&VideoSettings::default(), &subtitle);
+            assert_eq!(
+                property(&properties, "sub-color"),
+                Some(&Setting::Text(expected.into())),
+                "the startup path must match the page write for {css}"
+            );
+            assert_eq!(
+                property(&properties, "sub-back-color"),
+                Some(&Setting::Text(expected.into()))
+            );
+        }
     }
 
     #[test]

@@ -178,7 +178,14 @@ str_enum! {
 
 int_enum! {
     /// `mpv-hwdec`
-    pub enum Hwdec(No) {
+    ///
+    /// The default is `AutoSafe`, not the schema's old `0`: hardware decoding is
+    /// what makes a 4K stream playable on a laptop, and mpv's `auto-safe`
+    /// already falls back to software when no decoder is usable. Because `0`
+    /// was also the old schema's default, a stored `No` only means "software"
+    /// when [`VideoSettings::hwdec_configured`] says the user picked it; see
+    /// [`VideoSettings::effective_hwdec`].
+    pub enum Hwdec(AutoSafe) {
         No => 0,
         AutoSafe => 1,
         Vaapi => 2,
@@ -279,6 +286,13 @@ pub struct WindowSettings {
     pub is_force_window: bool,
     /// `is-overlay`: the sidebar overlays content instead of collapsing it.
     pub is_overlay: bool,
+    /// Draw the window titlebar ourselves instead of letting the compositor.
+    ///
+    /// This has no retired GSettings key: the GTK build always used the
+    /// platform's decorations. It is off by default so an upgrade keeps that
+    /// behaviour, and on means `open_main_window` requests client-side
+    /// decorations and the root view paints the titlebar and resize edges.
+    pub client_side_decorations: bool,
 }
 
 impl Default for WindowSettings {
@@ -290,6 +304,7 @@ impl Default for WindowSettings {
             is_fullscreen: false,
             is_force_window: true,
             is_overlay: false,
+            client_side_decorations: false,
         }
     }
 }
@@ -308,9 +323,15 @@ pub struct ThemeSettings {
 impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
-            mode: ThemeMode::Auto,
+            // DESIGN.md §2.1 is dark-first, so a profile that has never been
+            // touched opens dark. "Follow system" stays one click away in
+            // Settings; it is simply not what a media player shows first.
+            mode: ThemeMode::Dark,
             accent_color: "#AEB5FA".to_string(),
-            use_custom_accent_color: true,
+            // The neutral near-white accent is the design's own (§2.1: "the
+            // artwork supplies the colour"). A custom accent is opt-in, so the
+            // stored colour above is inert until the user turns the toggle on.
+            use_custom_accent_color: false,
         }
     }
 }
@@ -393,6 +414,15 @@ impl Default for LibrarySettings {
 pub struct VideoSettings {
     /// `mpv-hwdec`
     pub hwdec: Hwdec,
+    /// Whether [`VideoSettings::hwdec`] is the user's own choice.
+    ///
+    /// Files written before this field existed carry the schema's old default
+    /// (`Hwdec::No`) whether or not anybody chose it. Treating that as a
+    /// deliberate request for software decoding would pin every upgraded profile
+    /// to the CPU, so an unset value is read as "never chosen" and
+    /// [`VideoSettings::effective_hwdec`] raises it to hardware decoding. The
+    /// settings screen sets this to `true` the moment the value is edited.
+    pub hwdec_configured: bool,
     /// `mpv-renderer`
     pub renderer: Renderer,
     /// `mpv-video-scale`
@@ -428,7 +458,8 @@ pub struct VideoSettings {
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
-            hwdec: Hwdec::No,
+            hwdec: Hwdec::AutoSafe,
+            hwdec_configured: false,
             renderer: Renderer::Automatic,
             scale: VideoScale::Lanczos,
             deband: false,
@@ -444,6 +475,23 @@ impl Default for VideoSettings {
             audio_preferred_lang: PreferredLanguage::None,
             rec2100_pq_enabled: false,
             show_buffer_speed: true,
+        }
+    }
+}
+
+impl VideoSettings {
+    /// The decoder to ask mpv for, honouring the stored choice.
+    ///
+    /// `hwdec_configured` is the whole distinction between the two meanings of
+    /// `No`: a file from the GTK build carries the schema's old default `0`
+    /// without ever recording a choice, while the Settings screen writes `true`
+    /// on every hardware-decoding edit, including the edit that selects `No`.
+    /// The former becomes `AutoSafe` (nobody asked for software decoding); the
+    /// latter is returned untouched (the user explicitly did).
+    pub fn effective_hwdec(&self) -> Hwdec {
+        match self.hwdec {
+            Hwdec::No if !self.hwdec_configured => Hwdec::AutoSafe,
+            other => other,
         }
     }
 }
@@ -636,10 +684,10 @@ pub struct AccountSettings {
     pub device_uuid: String,
     /// `accounts`.
     ///
-    /// Raw JSON array (default `[]`). Deliberately not parsed here: the on-disk
-    /// shape written by the legacy client (`servername`, `server`, `port`,
-    /// `password`, `server_type`, …) does not match `models::Account` yet, so
-    /// typing this field would discard fields a user still needs.
+    /// Raw JSON array (default `[]`). It remains text here so unknown fields and
+    /// entries survive migration. The migration strips the obsolete plaintext
+    /// `password`; `models::Account` accepts both the GTK and current shapes at
+    /// the point where a session actually reads the list.
     pub accounts: String,
 }
 
@@ -655,6 +703,7 @@ impl Default for AccountSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
 
     #[test]
     fn theme_mode_round_trips_through_its_integer() {
@@ -692,5 +741,70 @@ mod tests {
         assert_eq!(ActionAfterVideoEnd::Loop.value(), 1);
         assert_eq!(SubtitleJustify::Center.value(), 1);
         assert_eq!(SubtitleBorderStyle::BackgroundBox.value(), 2);
+    }
+
+    #[test]
+    fn window_decorations_default_to_the_platform() {
+        // Opt-in: a profile that upgrades from the GTK build has no key to
+        // migrate, and requesting CSD would replace the titlebar it already has.
+        assert!(!WindowSettings::default().client_side_decorations);
+    }
+
+    #[test]
+    fn a_new_profile_asks_for_auto_safe_and_records_no_choice() {
+        let settings = Settings::default();
+        assert_eq!(settings.video.hwdec, Hwdec::AutoSafe);
+        assert!(!settings.video.hwdec_configured);
+        assert_eq!(settings.video.effective_hwdec(), Hwdec::AutoSafe);
+
+        let text = toml::to_string_pretty(&settings).expect("defaults must serialise");
+        assert!(text.contains("hwdec = 1"), "{text}");
+        assert!(text.contains("hwdec_configured = false"), "{text}");
+
+        let parsed: Settings = toml::from_str(&text).expect("defaults must parse back");
+        assert_eq!(parsed.video.hwdec, Hwdec::AutoSafe);
+        assert!(!parsed.video.hwdec_configured);
+        assert_eq!(parsed.video.effective_hwdec(), Hwdec::AutoSafe);
+    }
+
+    #[test]
+    fn an_upgraded_profile_with_the_old_default_decodes_in_hardware() {
+        // The GTK schema's default was `mpv-hwdec = 0`, and a file upgraded from
+        // it has no `hwdec_configured` key, so that zero is not a request for
+        // software decoding.
+        let settings: Settings =
+            toml::from_str("[video]\nhwdec = 0\n").expect("an upgraded file must parse");
+
+        assert_eq!(settings.video.hwdec, Hwdec::No);
+        assert!(!settings.video.hwdec_configured);
+        assert_eq!(settings.video.effective_hwdec(), Hwdec::AutoSafe);
+    }
+
+    #[test]
+    fn an_explicit_software_choice_survives_a_round_trip() {
+        let mut settings = Settings::default();
+        settings.video.hwdec = Hwdec::No;
+        // Exactly what the Settings screen writes when "None" is chosen.
+        settings.video.hwdec_configured = true;
+
+        let text = toml::to_string_pretty(&settings).expect("an explicit choice must serialise");
+        assert!(text.contains("hwdec = 0"), "{text}");
+        assert!(text.contains("hwdec_configured = true"), "{text}");
+
+        let parsed: Settings = toml::from_str(&text).expect("an explicit choice must parse back");
+        assert_eq!(parsed.video.hwdec, Hwdec::No);
+        assert!(parsed.video.hwdec_configured);
+        assert_eq!(parsed.video.effective_hwdec(), Hwdec::No);
+    }
+
+    #[test]
+    fn a_future_hwdec_value_is_preserved_for_the_mapping_to_downgrade() {
+        let settings: Settings =
+            toml::from_str("[video]\nhwdec = 99\n").expect("an unknown value must not fail");
+
+        assert_eq!(settings.video.hwdec, Hwdec::Unrecognized(99));
+        // The schema keeps what it does not understand; `media::options` is the
+        // layer that decides what mpv is asked for.
+        assert_eq!(settings.video.effective_hwdec(), Hwdec::Unrecognized(99));
     }
 }

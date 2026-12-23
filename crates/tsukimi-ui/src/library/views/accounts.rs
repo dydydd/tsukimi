@@ -7,16 +7,25 @@
 //! `Users/AuthenticateByName` with the token kept by the [`Session`].
 
 use gpui::{
+    AnyElement,
     Context,
+    Div,
     Entity,
+    Focusable,
+    FontWeight,
+    Hsla,
     IntoElement,
     Render,
     SharedString,
+    Stateful,
     Window,
+    actions,
     div,
     prelude::*,
     px,
 };
+#[cfg(test)]
+use tsukimi_core::models::PublicServerInfo;
 use tsukimi_core::{
     client::{
         JellyfinClient,
@@ -24,7 +33,6 @@ use tsukimi_core::{
     },
     models::{
         Account,
-        PublicServerInfo,
         ServerType,
     },
 };
@@ -41,11 +49,305 @@ use super::super::{
     },
     widgets,
 };
-use crate::theme::Theme;
-use tsukimi_platform::i18n::{
-    t,
-    t_fmt,
+use crate::theme::{
+    PAGE_GUTTER,
+    RADIUS_CARD,
+    RADIUS_DIALOG,
+    RADIUS_SMALL_BUTTON,
+    READING_MAX_WIDTH,
+    SPACE_1,
+    SPACE_2,
+    SPACE_3,
+    SPACE_5,
+    SPACE_6,
+    Theme,
 };
+use tsukimi_platform::i18n::t;
+
+// The one action the shell's overflow menu dispatches for this screen.
+//
+// The GTK window installed `win.add-server` and let the menu button call
+// `window.new_account()`. GPUI routes menu items through actions, so the shell
+// menu names this type and the server list is what answers it: whichever screen
+// is mounted, the dialog opens on top of it.
+actions!(accounts, [OpenAddServer]);
+
+/// The page title size from DESIGN.md §2.2: one 32 px title per page.
+const PAGE_TITLE_SIZE: f32 = 32.0;
+/// A card heading is deliberately smaller than a page title; it names a group
+/// without competing with the screen.
+const SECTION_TITLE_SIZE: f32 = 14.0;
+/// A server name is the row's title and is one step above body text.
+const SERVER_NAME_SIZE: f32 = 15.0;
+/// Secondary metadata: user, address and protocol.
+const META_SIZE: f32 = 13.0;
+/// Forms align their controls to one column, as Settings does.
+const FIELD_WIDTH: f32 = 320.0;
+/// Settings' rows breathe without becoming dashboard tiles.
+const ROW_MIN_HEIGHT: f32 = 44.0;
+
+/// The name a saved server can be recognised by, even when persistence carried
+/// only a URL. The fallback is a label, not invented server data.
+fn account_display_name(account: &Account) -> String {
+    if !account.server_name.is_empty() {
+        account.server_name.clone()
+    } else if !account.server_url.is_empty() {
+        account.server_url.clone()
+    } else {
+        t("Unnamed server")
+    }
+}
+
+/// The second line of a server row. GTK's `ServerActionRow` sets the subtitle to
+/// the account's username, so that is what this is; a partial account still gets
+/// a word rather than a blank line.
+fn account_subtitle(account: &Account) -> String {
+    if account.username.is_empty() {
+        t("Unknown user")
+    } else {
+        account.username.clone()
+    }
+}
+
+/// Whether the persisted fields are enough to reconnect locally.
+///
+/// This is not a reachability check: it only reports an account the app cannot
+/// even build a client from, which is the failure the list can know without a
+/// request.
+fn account_is_usable(account: &Account) -> bool {
+    !account.server_url.is_empty()
+        && !account.access_token.is_empty()
+        && normalize_server_url(&account.server_url).is_ok()
+}
+
+fn page_heading(title: String, subtitle: String, theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(PAGE_TITLE_SIZE))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.text)
+                .child(title),
+        )
+        .child(div().text_sm().text_color(theme.text_muted).child(subtitle))
+}
+
+/// One bounded group of rows, matching the Settings card: surface fill, one
+/// hairline border, 12 px radius and 20 px padding.
+fn section_card(
+    title: String, caption: Option<String>, rows: Vec<AnyElement>, theme: Theme,
+) -> AnyElement {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .p(px(SPACE_5))
+        .rounded(px(RADIUS_CARD))
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .text_size(px(SECTION_TITLE_SIZE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(title),
+        );
+    if let Some(caption) = caption {
+        card = card.child(
+            div()
+                .text_size(px(META_SIZE))
+                .text_color(theme.text_muted)
+                .child(caption),
+        );
+    }
+    card.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt(px(SPACE_1))
+            .children(rows),
+    )
+    .into_any_element()
+}
+
+fn read_only_row(label: String, value: String, theme: Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .w_full()
+        .min_h(px(ROW_MIN_HEIGHT))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_sm()
+                .text_color(theme.text)
+                .child(label),
+        )
+        .child(
+            div()
+                .w(px(FIELD_WIDTH))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .text_sm()
+                .text_color(theme.text_muted)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(value),
+        )
+        .into_any_element()
+}
+
+fn control_row(label: String, control: AnyElement, theme: Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .w_full()
+        .min_h(px(ROW_MIN_HEIGHT))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_sm()
+                .text_color(theme.text)
+                .child(label),
+        )
+        .child(
+            div()
+                .w(px(FIELD_WIDTH))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(control),
+        )
+        .into_any_element()
+}
+
+fn form_row(label: String, input: Entity<TextInput>, theme: Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .w_full()
+        .min_h(px(ROW_MIN_HEIGHT))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_sm()
+                .text_color(theme.text)
+                .child(label),
+        )
+        .child(div().w(px(FIELD_WIDTH)).flex_none().child(input))
+        .into_any_element()
+}
+
+fn status_line(message: String, color: Hsla) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .w_full()
+        .child(
+            div()
+                .w(px(FIELD_WIDTH))
+                .text_size(px(META_SIZE))
+                .text_color(color)
+                .child(message),
+        )
+        .into_any_element()
+}
+
+fn state_pill(label: String, color: Hsla, theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_full()
+        .bg(color.opacity(0.12))
+        .border_1()
+        .border_color(color.opacity(0.28))
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+        .child(
+            div()
+                .text_size(px(META_SIZE))
+                .text_color(theme.text)
+                .child(label),
+        )
+}
+
+/// A quiet destructive action: danger is in the label and border, not in a
+/// filled bar that would make removal look like the screen's primary purpose.
+fn danger_button(
+    id: impl Into<SharedString>, label: impl Into<SharedString>, theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.danger.opacity(0.55))
+        .text_color(theme.danger)
+        .text_sm()
+        .cursor_pointer()
+        .hover({
+            let danger = theme.danger;
+            move |style| style.bg(danger.opacity(0.12))
+        })
+        .on_click(on_click)
+        .child(label.into())
+}
+
+/// The second step of a destructive confirmation. The fill is the only urgent
+/// control on these pages, and it exists only after the user asked for it.
+fn confirm_button(
+    id: impl Into<SharedString>, label: impl Into<SharedString>, theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(theme.danger)
+        .text_color(theme.background)
+        .text_sm()
+        .cursor_pointer()
+        .hover({
+            let danger = theme.danger;
+            move |style| style.bg(danger.opacity(0.85))
+        })
+        .on_click(on_click)
+        .child(label.into())
+}
 
 /// The heading for a probed server: the name it gives itself when it reports
 /// one, else the selected protocol's brand.
@@ -53,6 +355,7 @@ use tsukimi_platform::i18n::{
 /// `product_name` is a **display string only**. A fork calls itself whatever it
 /// likes, so it must never be parsed to decide which protocol to speak —
 /// `ServerType` is the only thing that does that.
+#[cfg(test)]
 fn product_label(info: &PublicServerInfo, selected: ServerType) -> &str {
     if info.product_name.is_empty() {
         selected.display_name()
@@ -72,14 +375,6 @@ fn protocol_id(server_type: ServerType) -> String {
     format!("server-type-{}", server_type.index())
 }
 
-/// The other protocol, for a "reconnect as" action.
-fn other_server_type(server_type: ServerType) -> ServerType {
-    match server_type {
-        ServerType::Emby => ServerType::Jellyfin,
-        ServerType::Jellyfin => ServerType::Emby,
-    }
-}
-
 /// Re-points a stored account at a different protocol and reconnects it.
 ///
 /// This is a **repair**, not a way to change how a live server is spoken to: an
@@ -94,6 +389,7 @@ fn other_server_type(server_type: ServerType) -> ServerType {
 /// A no-op when the account already carries `server_type`, and storage is
 /// untouched if the client cannot be built — [`Session::use_account`] returns
 /// before persisting.
+#[cfg(test)]
 fn reconnect_on(session: &Session, account: &Account, server_type: ServerType) {
     if account.server_type() == server_type {
         return;
@@ -103,48 +399,473 @@ fn reconnect_on(session: &Session, account: &Account, server_type: ServerType) {
     session.use_account(&repaired);
 }
 
+// ---------------------------------------------------------------------------
+// Shared pieces for the two server screens
+// ---------------------------------------------------------------------------
+
+/// The GTK empty state is an `AdwStatusPage`: a 128 px symbolic icon, its title
+/// below, and one pill button. The measured centres at the reference window size
+/// are the ones these constants reproduce.
+const STATUS_ICON: f32 = 128.0;
+const STATUS_TITLE_SIZE: f32 = 28.0;
+const STATUS_ICON_TITLE_GAP: f32 = 28.0;
+const STATUS_TITLE_BUTTON_GAP: f32 = 32.0;
+const STATUS_BUTTON_WIDTH: f32 = 146.0;
+const STATUS_BUTTON_HEIGHT: f32 = 44.0;
+
+/// One row of the boxed server list, and of the add-server form. GTK's
+/// `AdwActionRow`/`AdwEntryRow` are both 56/48 tall; the list row is the taller
+/// of the two because it carries a subtitle.
+const LIST_CLAMP_WIDTH: f32 = 600.0;
+const SERVER_ROW_HEIGHT: f32 = 56.0;
+const FORM_ROW_HEIGHT: f32 = 55.0;
+const FORM_CLAMP_WIDTH: f32 = 568.0;
+const FORM_ROW_PAD: f32 = 14.0;
+const FORM_PORT_WIDTH: f32 = 168.0;
+const DIALOG_WIDTH: f32 = 800.0;
+const DIALOG_TITLE_HEIGHT: f32 = 46.0;
+const DIALOG_TITLE_SIZE: f32 = 15.0;
+const DIALOG_HINT_SIZE: f32 = 13.0;
+
+/// `network-server-symbolic`, drawn rather than loaded: the GTK icon theme is not
+/// available to GPUI, and one composed shape keeps the empty state and the row
+/// prefixes the same drawing.
+///
+/// `size` is the square the mark lives in, so the 128 px empty state and the
+/// 24 px row icon are the same code at two scales.
+fn server_glyph(size: f32, color: Hsla) -> Div {
+    // Adwaita's 16-unit monitor, including the hollow joint at the base.
+    let unit = size / 16.0;
+    let lamp = || div().size(px(2.0 * unit)).rounded_full().bg(color);
+    let foot = || {
+        div()
+            .w(px(4.0 * unit))
+            .h(px(2.0 * unit))
+            .rounded_full()
+            .bg(color)
+    };
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(unit))
+                .w_full()
+                .h(px(11.0 * unit))
+                .border(px(2.0 * unit))
+                .border_color(color)
+                .rounded(px(4.0 * unit))
+                .pl(px(2.0 * unit))
+                .child(lamp())
+                .child(lamp()),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(7.0 * unit))
+                .top(px(10.0 * unit))
+                .w(px(2.0 * unit))
+                .h(px(3.0 * unit))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(foot().mr(px(-unit)))
+                .child(
+                    div()
+                        .size(px(4.0 * unit))
+                        .rounded_full()
+                        .border(px(unit))
+                        .border_color(color),
+                )
+                .child(foot().ml(px(-unit))),
+        )
+}
+
+/// A trash can, drawn for the same reason: a symbolic icon name has no meaning in
+/// GPUI, and a glyph from the system font would vary with the locale's fonts.
+fn trash_glyph(color: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_end()
+        .w(px(16.0))
+        .h(px(16.0))
+        .child(div().w(px(6.0)).h(px(2.0)).bg(color))
+        .child(div().w(px(14.0)).h(px(2.0)).flex_none().bg(color))
+        .child(
+            div()
+                .w(px(11.0))
+                .h(px(10.0))
+                .flex_none()
+                .border_1()
+                .border_color(color)
+                .rounded(px(2.0)),
+        )
+}
+
+/// A flat, square icon button: the GTK rows' suffix buttons are `.flat`.
+fn icon_button(
+    id: impl Into<SharedString>, glyph: CharGlyph, theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(32.0))
+        .flex_none()
+        .rounded(px(RADIUS_SMALL_BUTTON))
+        .text_color(theme.text_muted)
+        .cursor_pointer()
+        .hover({
+            let hover = theme.hover_overlay;
+            move |style| style.bg(hover)
+        })
+        .on_click(on_click)
+        .child(match glyph {
+            CharGlyph::Text(glyph) => div().text_lg().child(glyph).into_any_element(),
+            CharGlyph::Trash => trash_glyph(theme.text_muted).into_any_element(),
+            CharGlyph::Eye(open) => eye_glyph(open, theme.text).into_any_element(),
+        })
+}
+
+/// What an [`icon_button`] draws. Named rather than a `&'static str` so the drawn
+/// icons cannot be mistaken for text glyphs.
+#[derive(Clone, Copy)]
+enum CharGlyph {
+    Text(&'static str),
+    Trash,
+    Eye(bool),
+}
+
+/// One bounded list, the GTK `boxed-list`: a single rounded surface whose rows are
+/// divided by hairlines.
+fn boxed_list(rows: Vec<AnyElement>, theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .overflow_hidden()
+        .rounded(px(RADIUS_CARD))
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.border)
+        .children(rows)
+}
+
+/// The dim layer and the card the add-server form lives in.
+///
+/// GTK presented an `AdwDialog` over the window: the content behind it dims, the
+/// dialog itself is a bordered card with its own header bar. The header bar above
+/// the content region belongs to the shell, so only the content dims here.
+fn dialog_shell(title: String, close: AnyElement, body: AnyElement, theme: Theme) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().absolute().inset_0().bg(gpui::black().opacity(0.55)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(12.0))
+                .py(px(28.0))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(DIALOG_WIDTH))
+                        .h_full()
+                        .max_h(px(1000.0))
+                        .flex_none()
+                        .overflow_hidden()
+                        .rounded(px(RADIUS_DIALOG))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_xl()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
+                                .h(px(DIALOG_TITLE_HEIGHT))
+                                .w_full()
+                                .flex_none()
+                                .px(px(SPACE_2))
+                                .child(div().flex_1())
+                                .child(
+                                    div().flex_1().flex().justify_center().child(
+                                        div()
+                                            .text_size(px(DIALOG_TITLE_SIZE))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text)
+                                            .child(title),
+                                    ),
+                                )
+                                .child(div().flex_1().flex().justify_end().child(close)),
+                        )
+                        .child(body),
+                ),
+        )
+}
+
+/// The caption-sized select GTK drew inside an `AdwEntryRow`: a filled chip with
+/// the current value and a chevron.
+fn chip_button(
+    id: impl Into<SharedString>, label: String, theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_none()
+        .h(px(30.0))
+        .px(px(SPACE_2))
+        .rounded(px(6.0))
+        .bg(theme.surface_active)
+        .text_sm()
+        .text_color(theme.text)
+        .cursor_pointer()
+        .hover({
+            let hover = theme.surface_hover;
+            move |style| style.bg(hover)
+        })
+        .on_click(on_click)
+        .child(label)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child("\u{25BE}"),
+        )
+}
+
+/// Small symbolic controls are drawn here so their weight and shape do not
+/// depend on the user's icon font.
+fn pencil_glyph(color: Hsla) -> Div {
+    div()
+        .relative()
+        .size(px(18.0))
+        .child(
+            div()
+                .absolute()
+                .left(px(3.0))
+                .top(px(11.0))
+                .size(px(4.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(6.0))
+                .top(px(8.0))
+                .size(px(4.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(9.0))
+                .top(px(5.0))
+                .size(px(4.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(12.0))
+                .top(px(3.0))
+                .size(px(3.0))
+                .rounded(px(1.0))
+                .bg(color),
+        )
+}
+
+fn eye_glyph(open: bool, color: Hsla) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(18.0))
+        .h(px(12.0))
+        .rounded_full()
+        .border(px(2.0))
+        .border_color(color)
+        .when(open, |eye| {
+            eye.child(div().size(px(5.0)).rounded_full().bg(color))
+        })
+}
+
+fn decorative_pencil(theme: Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.0))
+        .flex_none()
+        .child(pencil_glyph(theme.text))
+        .into_any_element()
+}
+
+/// The `Edit` global is how the row's pencil hands an account to the dialog.
+///
+/// The route enum is owned by the router and `Route::AddServer` carries no
+/// payload, so the account a dialog should prefill has to travel beside it. One
+/// global is enough: the dialog is modal, so there is never more than one pending
+/// request, and it is consumed on construction.
+#[derive(Default)]
+struct EditRequest(Option<Account>);
+
+impl gpui::Global for EditRequest {}
+
+fn request_edit(account: Option<Account>, cx: &mut gpui::App) {
+    cx.set_global(EditRequest(account));
+}
+
+fn take_edit_request(cx: &mut gpui::App) -> Option<Account> {
+    let request = cx.try_global::<EditRequest>().and_then(|r| r.0.clone());
+    cx.set_global(EditRequest(None));
+    request
+}
+
+// ---------------------------------------------------------------------------
+// The server list
+// ---------------------------------------------------------------------------
+
 /// The server list: the landing screen when nothing is signed in.
+///
+/// GTK's `Window::set_servers` swapped between two `GtkStackPage`s: an
+/// `AdwStatusPage` reading "No Server" with an "Add Server" button when the saved
+/// list was empty, and a clamped `GtkListBox` of `ServerActionRow`s otherwise.
+/// Clicking a row signed in; the row's own buttons edited or deleted it.
 pub struct ServersView {
     nav: Nav,
     session: Session,
+    /// A local failure to install a saved account, shown above the list so the
+    /// user can pick another server.
+    switch_error: Option<String>,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl ServersView {
     pub fn new(nav: Nav) -> Self {
         let session = nav.session().clone();
-        Self { nav, session }
+        Self {
+            nav,
+            session,
+            switch_error: None,
+            _theme_watch: None,
+        }
     }
 
-    fn account_row(
-        &self, account: Account, theme: Theme, cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self
-            .session
-            .client()
-            .is_some_and(|client| client.user_id() == account.user_id);
+    /// Opens the add dialog over this screen.
+    fn open_add(&self, cx: &mut Context<Self>) {
+        request_edit(None, cx);
+        self.nav.go(super::super::router::Route::AddServer, cx);
+        cx.notify();
+    }
+
+    /// Opens the same dialog prefilled with `account`, as the GTK pencil did.
+    fn open_edit(&self, account: Account, cx: &mut Context<Self>) {
+        request_edit(Some(account), cx);
+        self.nav.go(super::super::router::Route::AddServer, cx);
+        cx.notify();
+    }
+
+    /// GTK's `on_delete_clicked` removed the account straight away — there was no
+    /// confirmation step on this screen — and re-ran `set_servers`.
+    fn remove_account(&mut self, account: Account, cx: &mut Context<Self>) {
+        self.session.forget_account(&account);
+        self.switch_error = None;
+        cx.notify();
+    }
+
+    fn switch_to(&mut self, account: Account, cx: &mut Context<Self>) {
+        if !account_is_usable(&account) {
+            self.switch_error = Some(t(
+                "This saved server cannot be opened. Remove it or add it again.",
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.session.use_account(&account);
+        let installed = self.session.client().is_some_and(|client| {
+            client.user_id() == account.user_id && client.server().as_str() == account.server_url
+        });
+        if !installed {
+            self.switch_error = Some(t("This saved server could not be connected."));
+            cx.notify();
+            return;
+        }
+
+        self.switch_error = None;
+        self.nav.jump(super::super::router::Route::Home, cx);
+        cx.notify();
+    }
+
+    fn account_row(&self, account: Account, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.session.client().is_some_and(|client| {
+            client.user_id() == account.user_id && client.server().as_str() == account.server_url
+        });
+        let name = account_display_name(&account);
+        let subtitle = account_subtitle(&account);
+        let glyph_color = if active {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
+
         let selected = account.clone();
+        let edited = account.clone();
         let removed = account.clone();
-        // Which protocol this row reconnects on. Shown because two accounts on
-        // one host can differ, and because a wrong choice here is the one thing
-        // a user can fix from this screen.
-        let server_type = account.server_type();
+        let id = format!("account-{}-{}", account.server_url, account.user_id);
 
         div()
-            .id(SharedString::from(format!(
-                "account-{}-{}",
-                account.server_url, account.user_id
-            )))
+            .id(SharedString::from(id.clone()))
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
             .w_full()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(theme.surface)
-            .border_1()
-            .border_color(if active { theme.accent } else { theme.border })
+            .h(px(SERVER_ROW_HEIGHT))
+            .flex_none()
+            .px(px(SPACE_3))
+            .border_b_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover({
+                let hover = theme.hover_overlay;
+                move |style| style.bg(hover)
+            })
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.switch_to(selected.clone(), cx);
+            }))
+            .child(server_glyph(24.0, glyph_color))
             .child(
                 div()
                     .flex()
@@ -154,16 +875,13 @@ impl ServersView {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(SERVER_NAME_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(if account.server_name.is_empty() {
-                                account.server_url.clone()
-                            } else {
-                                account.server_name.clone()
-                            }),
+                            .child(name),
                     )
                     .child(
                         div()
@@ -172,443 +890,804 @@ impl ServersView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(format!(
-                                "{} · {} · {}",
-                                account.username,
-                                account.server_url,
-                                server_type.display_name()
-                            )),
+                            .child(subtitle),
                     ),
             )
-            .child(widgets::primary_button(
-                "account-use",
-                if active { t("Connected") } else { t("Connect") },
+            .child(icon_button(
+                SharedString::from(format!("account-edit-{id}")),
+                CharGlyph::Text("✎"),
                 theme,
                 cx.listener(move |view, _, _, cx| {
-                    view.session.use_account(&selected);
-                    if view.session.is_signed_in() {
-                        view.nav.jump(super::super::router::Route::Home, cx);
-                    }
-                    cx.notify();
+                    cx.stop_propagation();
+                    view.open_edit(edited.clone(), cx);
                 }),
             ))
-            .child(widgets::ghost_button(
-                "account-forget",
-                t("Remove"),
+            .child(icon_button(
+                SharedString::from(format!("account-delete-{id}")),
+                CharGlyph::Trash,
                 theme,
                 cx.listener(move |view, _, _, cx| {
-                    view.session.forget_account(&removed);
-                    cx.notify();
+                    cx.stop_propagation();
+                    view.remove_account(removed.clone(), cx);
                 }),
             ))
-            .child(widgets::ghost_button(
-                // Id keyed on the account, not the label: it must be unique per
-                // row and stable when the label changes protocol.
-                SharedString::from(format!(
-                    "account-protocol-{}-{}",
-                    account.server_url, account.user_id
-                )),
-                t_fmt(
-                    "Reconnect as {product}",
-                    &[("product", other_server_type(server_type).display_name())],
-                ),
-                theme,
-                cx.listener(move |view, _, _, cx| {
-                    reconnect_on(&view.session, &account, other_server_type(server_type));
-                    view.nav.jump(super::super::router::Route::Servers, cx);
-                    cx.notify();
-                }),
-            ))
+            .into_any_element()
+    }
+
+    /// The `AdwStatusPage` GTK showed with no saved accounts.
+    fn no_server_page(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .child(
+                server_glyph(STATUS_ICON, theme.text.opacity(0.55)).mb(px(STATUS_ICON_TITLE_GAP)),
+            )
+            .child(
+                div()
+                    .text_size(px(STATUS_TITLE_SIZE))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.text)
+                    .child(t("No Server"))
+                    .mb(px(STATUS_TITLE_BUTTON_GAP)),
+            )
+            .child(
+                div()
+                    .id("add-server-empty")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(STATUS_BUTTON_WIDTH))
+                    .h(px(STATUS_BUTTON_HEIGHT))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(theme.accent)
+                    .text_color(theme.on_accent)
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .cursor_pointer()
+                    .hover({
+                        let accent = theme.accent_hover;
+                        move |style| style.bg(accent)
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| view.open_add(cx)))
+                    .child(t("Add Server")),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for ServersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe_repaint(cx));
+        }
         let theme = *Theme::current(cx);
         let accounts = self.session.accounts();
 
-        let mut container = div()
-            .id("servers-scroll")
+        let page = if accounts.is_empty() {
+            self.no_server_page(theme, cx)
+        } else {
+            let rows = accounts
+                .into_iter()
+                .map(|account| self.account_row(account, theme, cx))
+                .collect::<Vec<_>>();
+
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w(px(LIST_CLAMP_WIDTH))
+                .flex_none()
+                .py(px(SPACE_3));
+            if let Some(message) = self.switch_error.clone() {
+                column = column.child(
+                    div()
+                        .w_full()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .rounded(px(RADIUS_CARD))
+                        .bg(theme.danger.opacity(0.12))
+                        .text_sm()
+                        .text_color(theme.text)
+                        .child(message),
+                );
+            }
+            column.child(boxed_list(rows, theme)).into_any_element()
+        };
+
+        div()
+            .id("servers-page")
             .flex()
             .flex_col()
-            .gap_3()
+            .items_center()
             .size_full()
-            .p_4()
             .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child(t("Servers")))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child(t("Pick a server to connect to, or add a new one.")),
-            );
-
-        if accounts.is_empty() {
-            container = container.child(widgets::empty_block(
-                &t("No servers yet. Add one to sign in."),
-                theme,
-            ));
-        } else {
-            for account in accounts {
-                container = container.child(self.account_row(account, theme, cx));
-            }
-        }
-
-        let nav = self.nav.clone();
-        container.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .child(widgets::primary_button(
-                    "add-server",
-                    t("Add server"),
-                    theme,
-                    move |_, _, cx| nav.go(super::super::router::Route::AddServer, cx),
-                )),
-        )
+            .child(page)
+            .on_action(cx.listener(|view, _: &OpenAddServer, _, cx| view.open_add(cx)))
     }
 }
 
-/// The add-server form: a URL, then a login.
+// ---------------------------------------------------------------------------
+// The add / edit server dialog
+// ---------------------------------------------------------------------------
+
+/// The address scheme, which GTK exposed as a two-item dropdown ahead of the
+/// address field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    fn label(self) -> &'static str {
+        match self {
+            Scheme::Http => "http://",
+            Scheme::Https => "https://",
+        }
+    }
+
+    /// The port GTK's `parse_url` filled in when a pasted URL carried none.
+    fn default_port(self) -> &'static str {
+        match self {
+            Scheme::Http => "80",
+            Scheme::Https => "443",
+        }
+    }
+
+    #[cfg(test)]
+    fn other(self) -> Self {
+        match self {
+            Scheme::Http => Scheme::Https,
+            Scheme::Https => Scheme::Http,
+        }
+    }
+
+    fn from_url(url: &str) -> (Self, String, String) {
+        match normalize_server_url(url) {
+            Ok(url) => {
+                let scheme = if url.scheme() == "https" {
+                    Scheme::Https
+                } else {
+                    Scheme::Http
+                };
+                // Keep the path: Jellyfin/Emby are commonly mounted below a
+                // reverse-proxy prefix, and dropping it changes the server.
+                let path = url.path().trim_end_matches('/');
+                let prefix = path.strip_suffix("/web/index.html").unwrap_or(path);
+                let host = format!("{}{prefix}", url.host_str().unwrap_or_default());
+                let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+                (scheme, host, port)
+            }
+            Err(_) => (Scheme::Http, String::new(), String::new()),
+        }
+    }
+}
+
+/// The add-server dialog: the GTK `AccountWindow`, which was also the edit
+/// dialog (`ActionType::Edit` changed the title and prefilled the fields, nothing
+/// else).
+///
+/// # Why the fields are not probed first
+///
+/// An earlier pass here split the form into "probe the URL, then sign in". GTK did
+/// not: it collected scheme, host, port, user and password in one dialog and
+/// answered `account.add` with a single login, fetching `System/Info/Public` only
+/// to name a server the user left unnamed. That single request is what this view
+/// does again, so the dialog behaves as the original did — one button, one round
+/// trip, and a server that is either added or reported as an error.
 pub struct AddServerView {
+    picker: Option<bool>,
     nav: Nav,
     session: Session,
-    /// Which protocol to speak. Chosen **before** the probe, because the probe
-    /// is itself protocol-specific: Emby answers under `/emby/`, so a wrong
-    /// choice fails at the first request rather than at login, and the failure
-    /// looks like a dead server rather than a wrong protocol.
-    server_type: ServerType,
-    url: Entity<TextInput>,
+    /// The account being edited, or `None` when adding.
+    editing: Option<Account>,
+    name: Entity<TextInput>,
+    host: Entity<TextInput>,
+    port: Entity<TextInput>,
     username: Entity<TextInput>,
     password: Entity<TextInput>,
-    /// The probe result, which also carries the server's display name.
-    server: Load<PublicServerInfo>,
-    /// Set once the URL probe has succeeded, which is when the credential fields
-    /// appear. Showing them before the URL is known invites a login against the
-    /// wrong host.
-    probed: bool,
-    login: Load<()>,
-    /// Set after a successful login so the button cannot be pressed twice.
-    done: bool,
+    scheme: Scheme,
+    server_type: ServerType,
+    /// Whether the password is drawn in the clear; GTK's `AdwPasswordEntryRow`
+    /// had the same eye toggle.
+    reveal_password: bool,
+    name_focused: bool,
+    state: Load<()>,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl AddServerView {
     pub fn new(nav: Nav, cx: &mut Context<Self>) -> Self {
         let session = nav.session().clone();
         let theme = *Theme::current(cx);
-        // Jellyfin is the default: it is the protocol the overwhelming majority
-        // of installs speak, and it matches the account fallback for blobs that
-        // predate the field (`Account::server_type`).
-        let server_type = ServerType::Jellyfin;
-        // The URL hint is an address, not prose: it stays as written.
-        let url = cx.new(|cx| TextInput::new(theme, "https://jellyfin.example.com", cx));
-        let username = cx.new(|cx| TextInput::new(theme, t("Username"), cx));
-        let password = cx.new(|cx| TextInput::new(theme, t("Password"), cx));
+        let editing = take_edit_request(cx);
 
-        // Submitting the URL field probes it; submitting the password signs in.
-        // Both live here rather than in the render tree so the key bindings work
-        // wherever focus is.
-        cx.subscribe(&url, |view, _, event: &text_input::Submitted, cx| {
-            let text = event.0.clone();
-            view.probe(text, cx);
+        let mut scheme = Scheme::Http;
+        let mut server_type = ServerType::Emby;
+        let mut host_text = String::new();
+        let mut port_text = String::new();
+        if let Some(account) = &editing {
+            server_type = account.server_type();
+            let (parsed_scheme, parsed_host, parsed_port) = Scheme::from_url(&account.server_url);
+            scheme = parsed_scheme;
+            host_text = parsed_host;
+            port_text = if parsed_port.is_empty() {
+                scheme.default_port().to_string()
+            } else {
+                parsed_port
+            };
+        }
+
+        let name = cx.new(|cx| TextInput::new(theme, t("Name"), cx).without_chrome());
+        if let Some(account) = &editing {
+            let value = account.server_name.clone();
+            name.update(cx, |input, cx| input.set_text(value, cx));
+        }
+        let host = cx.new(|cx| TextInput::new(theme, t("Server Address"), cx).without_chrome());
+        host.update(cx, |input, cx| input.set_text(host_text, cx));
+        let port = cx.new(|cx| TextInput::new(theme, t("Port"), cx).without_chrome());
+        port.update(cx, |input, cx| input.set_text(port_text, cx));
+        let username = cx.new(|cx| TextInput::new(theme, t("Username"), cx).without_chrome());
+        if let Some(account) = &editing {
+            let value = account.username.clone();
+            username.update(cx, |input, cx| input.set_text(value, cx));
+        }
+        let password = cx.new(|cx| {
+            TextInput::new(theme, t("Password"), cx)
+                .without_chrome()
+                .secret()
+        });
+
+        // Every field submits on return, as GTK's password row activated the
+        // default action.
+        for input in [&name, &host, &port, &username, &password] {
+            cx.subscribe(input, |view, _, _: &text_input::Submitted, cx| {
+                view.submit(cx);
+            })
+            .detach();
+            cx.subscribe(input, |view, _, _: &text_input::Cancelled, cx| {
+                if view.picker.take().is_none() {
+                    view.close(cx);
+                } else {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        // A pasted full URL is split into scheme, host and port, which is what
+        // GTK's `on_server_entry_changed` did.
+        cx.subscribe(&host, |view, _, event: &text_input::Changed, cx| {
+            view.split_address(event.0.clone(), cx);
         })
         .detach();
+
+        let theme_watch = Theme::observe_repaint(cx);
 
         Self {
             nav,
             session,
-            server_type,
-            url,
+            editing,
+            name,
+            host,
+            port,
             username,
             password,
-            server: Load::Idle,
-            probed: false,
-            login: Load::Idle,
-            done: false,
+            scheme,
+            server_type,
+            reveal_password: false,
+            picker: None,
+            name_focused: false,
+            state: Load::Idle,
+            _theme_watch: Some(theme_watch),
         }
     }
 
-    /// Switches the protocol and re-probes.
+    /// The dialog title: GTK set "Edit Server" on the nav page for an edit and
+    /// left "Add a New Server" otherwise.
+    fn title(&self) -> String {
+        if self.editing.is_some() {
+            t("Edit Server")
+        } else {
+            t("Add a New Server")
+        }
+    }
+
+    /// Splits `scheme://host:port` typed into the address field.
     ///
-    /// A probe result belongs to the protocol it was fetched with, so keeping it
-    /// across a switch would leave the "Continue" button offering a resolved
-    /// server that was answered under a different base path. Re-probing costs one
-    /// request and cannot be stale.
-    fn set_server_type(&mut self, server_type: ServerType, cx: &mut Context<Self>) {
-        if self.server_type == server_type {
+    /// Only text that carries a scheme is treated as a whole URL: a bare host is
+    /// what the field is for, and re-parsing it on every keystroke would rewrite
+    /// the text out from under the caret.
+    fn split_address(&mut self, text: String, cx: &mut Context<Self>) {
+        if !text.contains("://") {
             return;
         }
-        self.server_type = server_type;
-        // The credential half collapses back to hidden: it was only shown for a
-        // server that has now been re-queried.
-        self.probed = false;
-        self.server = Load::Idle;
-        self.login = Load::Idle;
-        cx.notify();
-
-        let raw = self.url.read(cx).text();
-        if !raw.trim().is_empty() {
-            self.probe(raw, cx);
+        let (scheme, host, port) = Scheme::from_url(&text);
+        if host.is_empty() || host == text {
+            return;
         }
-    }
-
-    /// Resolves the typed URL against the server's public info.
-    fn probe(&mut self, raw: String, cx: &mut Context<Self>) {
-        let url = match normalize_server_url(&raw) {
-            Ok(url) => url,
-            Err(error) => {
-                self.server = Load::Failed(super::super::data::describe(&error));
-                self.probed = false;
-                cx.notify();
-                return;
-            }
+        let port = if port.is_empty() {
+            scheme.default_port().to_string()
+        } else {
+            port
         };
 
-        self.server = Load::Loading;
+        self.scheme = scheme;
+        self.host.update(cx, |input, cx| input.set_text(host, cx));
+        self.port.update(cx, |input, cx| input.set_text(port, cx));
         cx.notify();
-
-        let server_type = self.server_type;
-        cx.spawn(async move |this, cx| {
-            let result = super::super::data::request(async move {
-                JellyfinClient::public_server_info_at(url, server_type).await
-            })
-            .await;
-
-            this.update(cx, |view, cx| {
-                // The user can switch protocols while this is in flight; a late
-                // answer for the old one must not resurrect it as `probed`.
-                if view.server_type != server_type {
-                    return;
-                }
-                match result {
-                    Ok(info) => {
-                        view.server = Load::Ready(info);
-                        view.probed = true;
-                        view.login = Load::Idle;
-                    }
-                    Err(message) => {
-                        view.server = Load::Failed(message);
-                        view.probed = false;
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
-    /// Signs in and installs the session.
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let raw = self.url.read(cx).text();
+    fn picker(&self, protocol: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = if protocol {
+            "server-type-chip"
+        } else {
+            "server-scheme-chip"
+        };
+        let label = if protocol {
+            self.server_type.display_name()
+        } else {
+            self.scheme.label()
+        };
+        let open = self.picker == Some(protocol);
+        let button = chip_button(
+            id,
+            label.to_owned(),
+            theme,
+            cx.listener(move |view, _, _, cx| {
+                view.picker = (!open).then_some(protocol);
+                cx.notify();
+            }),
+        );
+        if !open {
+            return button.into_any_element();
+        }
+        let mut panel = div()
+            .id("server-picker")
+            .flex()
+            .flex_col()
+            .p_1()
+            .w(px(154.0))
+            .bg(theme.surface_elevated)
+            .rounded(px(10.0))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                view.picker = None;
+                cx.notify();
+            }));
+        for second in [false, true] {
+            let ty = if second {
+                ServerType::Jellyfin
+            } else {
+                ServerType::Emby
+            };
+            let scheme = if second { Scheme::Https } else { Scheme::Http };
+            let (key, title, selected) = if protocol {
+                (protocol_id(ty), ty.display_name(), ty == self.server_type)
+            } else {
+                (
+                    format!("scheme-{second}"),
+                    scheme.label(),
+                    scheme == self.scheme,
+                )
+            };
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(key))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |el| el.bg(theme.hover_overlay))
+                    .child(format!("{}  {title}", if selected { "✓" } else { "  " }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.picker = None;
+                        if protocol {
+                            view.set_server_type(ty, cx);
+                        } else {
+                            view.set_scheme(scheme, cx);
+                        }
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        div()
+            .relative()
+            .child(button)
+            .child(gpui::deferred(
+                gpui::anchored()
+                    .offset(gpui::point(px(0.0), px(32.0)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(panel),
+            ))
+            .into_any_element()
+    }
+
+    fn set_server_type(&mut self, server_type: ServerType, cx: &mut Context<Self>) {
+        self.server_type = server_type;
+        cx.notify();
+    }
+
+    fn set_scheme(&mut self, scheme: Scheme, cx: &mut Context<Self>) {
+        // The port the other scheme implies, unless the user typed one that is not
+        // the old default.
+        let current = self.port.read(cx).text();
+        if current.trim().is_empty() || current.trim() == self.scheme.default_port() {
+            let port = scheme.default_port().to_string();
+            self.port.update(cx, |input, cx| input.set_text(port, cx));
+        }
+        self.scheme = scheme;
+        cx.notify();
+    }
+
+    /// The URL the fields currently describe.
+    fn server_url(scheme: Scheme, address: &str, port: &str) -> Option<url::Url> {
+        let port = port.trim().parse::<u16>().ok().filter(|p| *p != 0)?;
+        let mut url =
+            normalize_server_url(&format!("{}{}", scheme.label(), address.trim())).ok()?;
+        url.set_port(Some(port)).ok()?;
+        Some(url)
+    }
+
+    /// GTK's `AccountWindow::add`: validate, sign in, store, close.
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_loading() {
+            return;
+        }
+        let name = self.name.read(cx).text();
         let username = self.username.read(cx).text();
         let password = self.password.read(cx).text();
+        let host = self.host.read(cx).text();
+        let port = self.port.read(cx).text();
 
-        if username.trim().is_empty() {
-            self.login = Load::Failed(t("Enter a username."));
+        if host.trim().is_empty()
+            || port.trim().is_empty()
+            || username.trim().is_empty()
+            // GTK required a password; an edit may keep the stored login instead.
+            || (password.is_empty() && self.editing.is_none())
+        {
+            self.state = Load::Failed(t("Fields must be filled in"));
             cx.notify();
             return;
         }
 
-        let url = match normalize_server_url(&raw) {
-            Ok(url) => url,
-            Err(error) => {
-                self.login = Load::Failed(super::super::data::describe(&error));
-                cx.notify();
+        let Some(url) = Self::server_url(self.scheme, &host, &port) else {
+            self.state = Load::Failed(t("Invalid server address or port"));
+            cx.notify();
+            return;
+        };
+
+        // An edit that did not ask for a new password keeps the stored token: the
+        // password is not saved, and re-entering it is not needed to rename a
+        // server or correct its address. Moving the account to another server
+        // would need credentials, so that path always re-authenticates.
+        if let Some(editing) = self.editing.clone() {
+            let unchanged_address = normalize_server_url(&editing.server_url)
+                .map(|old| old == url)
+                .unwrap_or(false);
+            if password.is_empty()
+                && unchanged_address
+                && username.trim() == editing.username
+                && self.server_type == editing.server_type()
+            {
+                let account = Account {
+                    server_name: if name.trim().is_empty() {
+                        editing.server_name.clone()
+                    } else {
+                        name.trim().to_string()
+                    },
+                    username: username.trim().to_string(),
+                    server_url: url.to_string(),
+                    server_type: Some(self.server_type),
+                    ..editing
+                };
+                self.store(account, None, cx);
                 return;
             }
-        };
-        let server_name = match &self.server {
-            Load::Ready(info) => info.server_name.clone(),
-            _ => String::new(),
-        };
-        let server_type = self.server_type;
+        }
 
-        self.login = Load::Loading;
+        if password.is_empty() {
+            self.state = Load::Failed(t("Fields must be filled in"));
+            cx.notify();
+            return;
+        }
+        let server_type = self.server_type;
+        let username = username.trim().to_string();
+        self.state = Load::Loading;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = super::super::data::request(async move {
-                let mut client = JellyfinClient::new(url, server_type)?;
+                let mut client = JellyfinClient::new(url.clone(), server_type)?;
                 let response = client.authenticate(&username, &password).await?;
-                Ok((client, response))
+                let server_name = if name.trim().is_empty() {
+                    JellyfinClient::public_server_info_at(url, server_type)
+                        .await
+                        .map(|info| info.server_name)
+                        .unwrap_or_default()
+                } else {
+                    name.trim().to_string()
+                };
+                Ok((client, response, server_name))
             })
             .await;
 
-            this.update(cx, |view, cx| {
-                match result {
-                    Ok((client, response)) => {
-                        let name = if server_name.is_empty() {
-                            response.user.name.clone()
-                        } else {
-                            server_name.clone()
-                        };
-                        view.session.signed_in(client, &response.user.name, &name);
-                        view.login = Load::Ready(());
-                        view.done = true;
-                        view.nav.jump(super::super::router::Route::Home, cx);
-                    }
-                    Err(message) => {
-                        view.login = Load::Failed(message);
-                    }
+            this.update(cx, |view, cx| match result {
+                Ok((client, response, server_name)) => {
+                    let account = client.account(&response.user.name, &server_name);
+                    view.store(account, Some(client), cx);
                 }
-                cx.notify();
+                Err(message) => {
+                    view.state = Load::Failed(message);
+                    cx.notify();
+                }
             })
             .ok();
         })
         .detach();
     }
+
+    /// Applies the dialog's result to the session and closes it.
+    ///
+    /// Adding behaves like GTK: the account is saved and the client is *not*
+    /// installed, so the user lands back on the server list and picks the server
+    /// to sign in. Editing the active account keeps the session: its client is
+    /// rebuilt from the corrected account instead of being dropped.
+    fn store(&mut self, account: Account, client: Option<JellyfinClient>, cx: &mut Context<Self>) {
+        if account.user_id.is_empty() || account.access_token.is_empty() {
+            self.state = Load::Failed(t("Invalid server response"));
+            cx.notify();
+            return;
+        }
+
+        let was_active = self.editing.as_ref().is_some_and(|editing| {
+            self.session.client().is_some_and(|client| {
+                client.user_id() == editing.user_id
+                    && client.server().as_str() == editing.server_url
+            })
+        });
+
+        // Replace the list and (only when this was the active account) the
+        // client in one session operation. Do not sign out/in around this: that
+        // used to clear an unrelated session while editing a saved row.
+        self.session
+            .save_account(account, self.editing.as_ref(), was_active, client);
+
+        self.state = Load::Ready(());
+        self.close(cx);
+    }
+
+    /// Closing the dialog returns to whatever was under it.
+    fn close(&self, cx: &mut Context<Self>) {
+        if self.nav.router().can_go_back() {
+            self.nav.back(cx);
+        } else if self.session.is_signed_in() {
+            self.nav.jump(super::super::router::Route::Home, cx);
+        } else {
+            self.nav.jump(super::super::router::Route::Servers, cx);
+        }
+    }
+
+    fn toggle_password_visibility(&mut self, cx: &mut Context<Self>) {
+        self.reveal_password = !self.reveal_password;
+        let secret = !self.reveal_password;
+        self.password
+            .update(cx, |input, cx| input.set_secret(secret, cx));
+        cx.notify();
+    }
+
+    /// One 48 px row of the form: a hairline separates it from its neighbours, as
+    /// `AdwEntryRow` does inside a `boxed-list`.
+    fn form_row(
+        &self, id: &'static str, content: Vec<AnyElement>, focused: bool, theme: Theme,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .h(px(FORM_ROW_HEIGHT))
+            .flex_none()
+            .px(px(FORM_ROW_PAD))
+            .border_b_1()
+            .border_color(if focused { theme.accent } else { theme.border })
+            .when(focused, |row| row.border_1().rounded(px(RADIUS_CARD)))
+            .children(content)
+            .into_any_element()
+    }
 }
 
 impl Render for AddServerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe_repaint(cx));
+        }
         let theme = *Theme::current(cx);
+        let name_focus = self.name.read(cx).focus_handle(cx);
+        let host_focus = self.host.read(cx).focus_handle(cx);
+        let port_focus = self.port.read(cx).focus_handle(cx);
+        let username_focus = self.username.read(cx).focus_handle(cx);
+        let password_focus = self.password.read(cx).focus_handle(cx);
+        if !self.name_focused {
+            window.focus(&name_focus, cx);
+            self.name_focused = true;
+        }
 
-        let server_type = self.server_type;
-        let server_status: gpui::AnyElement = match &self.server {
-            Load::Idle => widgets::empty_block(
-                &t_fmt(
-                    "Enter the URL of your {product} server.",
-                    &[("product", server_type.display_name())],
-                ),
-                theme,
-            ),
-            Load::Loading => widgets::spinner(theme),
-            Load::Failed(message) => widgets::error_block(message, theme),
-            Load::Ready(info) => div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text)
-                        .child(info.server_name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        // The server's own product string, which is what a fork
-                        // will want to see; the selected protocol is only the
-                        // fallback when it reports none.
-                        .child(t_fmt(
-                            "{product} {version}",
-                            &[
-                                ("product", product_label(info, server_type)),
-                                ("version", &info.version),
-                            ],
-                        )),
+        let name_row = self.form_row(
+            "add-server-name",
+            vec![
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.name.clone())
+                    .into_any_element(),
+                self.picker(true, theme, cx),
+            ],
+            name_focus.is_focused(window),
+            theme,
+        );
+        let address_row = self.form_row(
+            "add-server-address",
+            vec![
+                self.picker(false, theme, cx),
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.host.clone())
+                    .into_any_element(),
+                decorative_pencil(theme),
+                div()
+                    .w(px(FORM_PORT_WIDTH))
+                    .h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .px(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(gpui::rgb(0x46464c))
+                    .child(self.port.clone())
+                    .into_any_element(),
+            ],
+            host_focus.is_focused(window) || port_focus.is_focused(window),
+            theme,
+        );
+        let username_row = self.form_row(
+            "add-server-username",
+            vec![
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.username.clone())
+                    .into_any_element(),
+                decorative_pencil(theme),
+            ],
+            username_focus.is_focused(window),
+            theme,
+        );
+        let password_row = self.form_row(
+            "add-server-password",
+            vec![
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.password.clone())
+                    .into_any_element(),
+                decorative_pencil(theme),
+                icon_button(
+                    "password-visibility",
+                    CharGlyph::Eye(self.reveal_password),
+                    theme,
+                    cx.listener(|view, _, _, cx| view.toggle_password_visibility(cx)),
                 )
                 .into_any_element(),
-        };
+            ],
+            password_focus.is_focused(window),
+            theme,
+        );
 
-        let mut form = div()
+        let group = div()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(RADIUS_CARD))
+            .bg(gpui::rgb(0x323236))
+            .border_1()
+            .border_color(theme.border)
+            .child(name_row)
+            .child(address_row)
+            .child(username_row)
+            .child(password_row);
+
+        let mut column = div()
             .flex()
             .flex_col()
-            .gap_2()
-            .w(px(420.0))
+            .gap(px(18.0))
+            .w_full()
+            .max_w(px(FORM_CLAMP_WIDTH + 32.0))
+            .px(px(16.0))
+            .flex_none()
+            // account.ui's clamp carries a 36 px top margin above the hint.
+            .pt(px(36.0))
+            .pb(px(SPACE_5))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(t("Server type")),
-                    )
-                    .child(div().flex().flex_row().gap_1().children(
-                        [ServerType::Jellyfin, ServerType::Emby].map(|option| {
-                            let selected = option == server_type;
-                            div()
-                                .id(SharedString::from(protocol_id(option)))
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_xs()
-                                .when(selected, |this| this.bg(theme.accent.opacity(0.25)))
-                                .when(!selected, |this| this.bg(theme.surface))
-                                .text_color(if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                })
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.set_server_type(option, cx);
-                                }))
-                                .child(option.display_name())
-                        }),
-                    )),
+                    .text_size(px(DIALOG_HINT_SIZE))
+                    .text_color(theme.text_muted)
+                    .child(t("Enter the server details below.")),
             )
-            .child(text_input::labelled(
-                t("Server URL"),
-                self.url.clone(),
-                theme,
-            ))
-            .child(widgets::primary_button(
-                "probe-server",
-                t("Continue"),
-                theme,
-                cx.listener(|view, _, _, cx| {
-                    let text = view.url.read(cx).text();
-                    view.probe(text, cx);
-                }),
-            ))
-            .child(server_status);
+            .child(group);
 
-        if self.probed && !self.done {
-            form = form
-                .child(widgets::divider(theme))
-                .child(text_input::labelled(
-                    t("Username"),
-                    self.username.clone(),
-                    theme,
-                ))
-                .child(text_input::labelled(
-                    t("Password"),
-                    self.password.clone(),
-                    theme,
-                ))
-                .child(widgets::primary_button(
-                    "sign-in",
-                    if self.login.is_loading() {
-                        t("Signing in…")
-                    } else {
-                        t("Sign in")
-                    },
-                    theme,
-                    cx.listener(|view, _, _, cx| view.sign_in(cx)),
-                ));
-        }
-
-        match &self.login {
-            Load::Idle => {}
-            Load::Loading => form = form.child(widgets::spinner(theme)),
-            Load::Failed(message) => form = form.child(widgets::error_block(message, theme)),
-            Load::Ready(()) => {
-                form = form.child(widgets::empty_block(&t("Signed in."), theme));
-            }
-        }
-
-        div()
-            .id("add-server-scroll")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .size_full()
-            .p_4()
-            .overflow_y_scroll()
-            .child(
+        if let Load::Failed(message) = &self.state {
+            column = column.child(
                 div()
-                    .text_2xl()
+                    .w_full()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .rounded(px(RADIUS_SMALL_BUTTON))
+                    .bg(theme.danger.opacity(0.15))
+                    .text_size(px(DIALOG_HINT_SIZE))
                     .text_color(theme.text)
-                    .child(t("Add server")),
-            )
-            .child(form)
+                    .child(message.clone()),
+            );
+        }
+
+        let loading = self.state.is_loading();
+        column = column.child(
+            div()
+                .id("add-server-submit")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .w_full()
+                .h(px(44.0))
+                .flex_none()
+                .rounded(px(11.0))
+                .bg(theme.accent)
+                .text_color(gpui::rgb(0x101014))
+                .text_size(px(16.0))
+                .font_weight(FontWeight::BOLD)
+                .cursor_pointer()
+                .hover({
+                    let accent = theme.accent_hover;
+                    move |style| style.bg(accent)
+                })
+                .on_click(cx.listener(|view, _, _, cx| view.submit(cx)))
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(if loading { "\u{2026}" } else { "+" }),
+                )
+                .child(if loading { t("Loading…") } else { t("Add") }),
+        );
+
+        let body = div()
+            .id("add-server-body")
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .child(column)
+            .into_any_element();
+
+        let close = icon_button(
+            "add-server-close",
+            CharGlyph::Text("✕"),
+            theme,
+            cx.listener(|view, _, _, cx| view.close(cx)),
+        )
+        .into_any_element();
+
+        dialog_shell(self.title(), close, body, theme)
     }
 }
 
@@ -621,6 +1700,10 @@ pub struct AccountSettingsView {
     password_current: Entity<TextInput>,
     password_new: Entity<TextInput>,
     password_state: Load<()>,
+    /// Signing out is destructive to the session, not to the saved server, so it
+    /// still asks once before dropping it.
+    confirm_sign_out: bool,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl AccountSettingsView {
@@ -629,6 +1712,7 @@ impl AccountSettingsView {
         let theme = *Theme::current(cx);
         let password_current = cx.new(|cx| TextInput::new(theme, t("Current password"), cx));
         let password_new = cx.new(|cx| TextInput::new(theme, t("New password"), cx));
+        let theme_watch = Theme::observe_repaint(cx);
         let mut view = Self {
             nav,
             session,
@@ -636,6 +1720,8 @@ impl AccountSettingsView {
             password_current,
             password_new,
             password_state: Load::Idle,
+            confirm_sign_out: false,
+            _theme_watch: Some(theme_watch),
         };
         view.load_server(cx);
         view
@@ -684,7 +1770,15 @@ impl AccountSettingsView {
                 .await;
             this.update(cx, |view, cx| {
                 view.password_state = match result {
-                    Ok(()) => Load::Ready(()),
+                    Ok(()) => {
+                        view.password_current.update(cx, |input, cx| {
+                            input.set_text("", cx);
+                        });
+                        view.password_new.update(cx, |input, cx| {
+                            input.set_text("", cx);
+                        });
+                        Load::Ready(())
+                    }
                     Err(message) => Load::Failed(message),
                 };
                 cx.notify();
@@ -696,45 +1790,92 @@ impl AccountSettingsView {
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.session.sign_out();
+        self.confirm_sign_out = false;
         self.nav.jump(super::super::router::Route::Servers, cx);
         cx.notify();
     }
 }
 
 impl Render for AccountSettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe_repaint(cx));
+        }
         let theme = *Theme::current(cx);
 
         if !self.session.is_signed_in() {
+            let nav = self.nav.clone();
             return div()
                 .id("account-signed-out")
                 .flex()
-                .flex_col()
+                .flex_row()
+                .justify_center()
                 .size_full()
-                .p_4()
-                .child(widgets::empty_block(&t("Not signed in."), theme))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .w_full()
+                        .max_w(px(READING_MAX_WIDTH))
+                        .px(px(PAGE_GUTTER))
+                        .py(px(SPACE_6))
+                        .child(page_heading(
+                            t("Account"),
+                            t("Manage the signed-in server and user."),
+                            theme,
+                        ))
+                        .child(section_card(
+                            t("Session"),
+                            Some(t("There is no active account.")),
+                            vec![
+                                widgets::empty_block(&t("Sign in to manage an account."), theme),
+                                div()
+                                    .flex()
+                                    .justify_center()
+                                    .w_full()
+                                    .child(widgets::primary_button(
+                                        "account-choose-server",
+                                        t("Choose a server"),
+                                        theme,
+                                        move |_, _, cx| {
+                                            nav.go(super::super::router::Route::Servers, cx)
+                                        },
+                                    ))
+                                    .into_any_element(),
+                            ],
+                            theme,
+                        )),
+                )
                 .into_any_element();
         }
 
-        let mut container = div()
-            .id("account-scroll")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .size_full()
-            .p_4()
-            .overflow_y_scroll()
-            .child(div().text_2xl().text_color(theme.text).child(t("Account")))
-            .child(widgets::meta_line(
-                &t("User"),
-                self.session.user_name(),
+        let mut account_rows: Vec<AnyElement> = vec![
+            read_only_row(
+                t("User"),
+                if self.session.user_name().is_empty() {
+                    t("Not reported")
+                } else {
+                    self.session.user_name()
+                },
                 theme,
-            ))
-            .child(widgets::meta_line(
-                &t("Server"),
-                self.session.server_name(),
+            ),
+            read_only_row(
+                t("Server"),
+                if self.session.server_name().is_empty() {
+                    t("Not reported")
+                } else {
+                    self.session.server_name()
+                },
                 theme,
-            ));
+            ),
+            control_row(
+                t("Status"),
+                state_pill(t("Connected"), theme.success, theme).into_any_element(),
+                theme,
+            ),
+        ];
 
         // Which protocol the live client is speaking. Read from the client, not
         // from the stored account: the account is what a *future* launch will
@@ -742,91 +1883,174 @@ impl Render for AccountSettingsView {
         // disagree right after a repair.
         if let Some(client) = self.session.client() {
             let server_type = client.server_type();
-            container = container
-                .child(widgets::meta_line(
-                    &t("Server type"),
-                    server_type.display_name().to_string(),
-                    theme,
-                ))
-                .when(server_type == ServerType::Emby, |this| {
-                    this.child(widgets::chip(t("Emby protocol"), theme))
-                });
+            account_rows.push(read_only_row(
+                t("Server type"),
+                server_type.display_name().to_string(),
+                theme,
+            ));
+            if server_type == ServerType::Emby {
+                account_rows.push(read_only_row(t("Protocol"), t("Emby protocol"), theme));
+            }
         }
 
-        container = container.child(match &self.server {
-            Load::Idle | Load::Loading => widgets::spinner(theme),
-            Load::Failed(message) => widgets::error_block(message, theme),
-            Load::Ready(info) => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(widgets::meta_line(
-                    &t("Version"),
-                    info.version.clone(),
+        match &self.server {
+            Load::Idle | Load::Loading => account_rows.push(widgets::spinner(theme)),
+            Load::Failed(message) => {
+                account_rows.push(widgets::error_block(message, theme));
+                account_rows.push(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .w_full()
+                        .child(widgets::ghost_button(
+                            "retry-server-info",
+                            t("Try again"),
+                            theme,
+                            cx.listener(|view, _, _, cx| view.load_server(cx)),
+                        ))
+                        .into_any_element(),
+                );
+            }
+            Load::Ready(info) => {
+                account_rows.push(read_only_row(
+                    t("Version"),
+                    if info.version.is_empty() {
+                        t("Not reported")
+                    } else {
+                        info.version.clone()
+                    },
                     theme,
-                ))
-                .child(widgets::meta_line(
-                    &t("Local address"),
-                    info.local_address.clone(),
+                ));
+                account_rows.push(read_only_row(
+                    t("Local address"),
+                    if info.local_address.is_empty() {
+                        t("Not reported")
+                    } else {
+                        info.local_address.clone()
+                    },
                     theme,
-                ))
-                .when(!info.wan_address.is_empty(), |this| {
-                    this.child(widgets::meta_line(
-                        &t("Remote address"),
+                ));
+                if !info.wan_address.is_empty() {
+                    account_rows.push(read_only_row(
+                        t("Remote address"),
                         info.wan_address.clone(),
                         theme,
-                    ))
-                })
-                .into_any_element(),
-        });
+                    ));
+                }
+            }
+        }
 
-        // `Stateful<Div>` and `Div` are different types, so the second half is a
-        // tail expression rather than a reassignment into `container`.
-        container
-            .child(widgets::divider(theme))
-            .child(
-                div()
-                    .text_base()
-                    .text_color(theme.text)
-                    .child(t("Change password")),
-            )
-            .child(
-                div()
-                    .w(px(420.0))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(text_input::labelled(
-                        t("Current password"),
-                        self.password_current.clone(),
-                        theme,
-                    ))
-                    .child(text_input::labelled(
-                        t("New password"),
-                        self.password_new.clone(),
-                        theme,
-                    ))
-                    .child(widgets::primary_button(
-                        "change-password",
-                        t("Change password"),
-                        theme,
-                        cx.listener(|view, _, _, cx| view.change_password(cx)),
-                    )),
-            )
-            .when_some(
-                self.password_state.error().map(str::to_string),
-                |this, message: String| this.child(widgets::error_block(&message, theme)),
-            )
-            .when(matches!(self.password_state, Load::Ready(())), |this| {
-                this.child(widgets::empty_block(&t("Password changed."), theme))
-            })
-            .child(widgets::divider(theme))
-            .child(widgets::ghost_button(
+        let change_label = if self.password_state.is_loading() {
+            t("Changing…")
+        } else {
+            t("Change password")
+        };
+        let mut password_rows = vec![
+            form_row(t("Current password"), self.password_current.clone(), theme),
+            form_row(t("New password"), self.password_new.clone(), theme),
+            div()
+                .flex()
+                .justify_end()
+                .w_full()
+                .pt(px(SPACE_1))
+                .child(widgets::primary_button(
+                    "change-password",
+                    change_label,
+                    theme,
+                    cx.listener(|view, _, _, cx| view.change_password(cx)),
+                ))
+                .into_any_element(),
+        ];
+        match &self.password_state {
+            Load::Idle => {}
+            Load::Loading => {
+                password_rows.push(status_line(t("Changing password…"), theme.text_muted))
+            }
+            Load::Failed(message) => {
+                password_rows.push(status_line(message.clone(), theme.danger));
+            }
+            Load::Ready(()) => {
+                password_rows.push(status_line(t("Password changed."), theme.success));
+            }
+        }
+
+        let sign_out_control = if self.confirm_sign_out {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(widgets::ghost_button(
+                    "sign-out-cancel",
+                    t("Cancel"),
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        view.confirm_sign_out = false;
+                        cx.notify();
+                    }),
+                ))
+                .child(confirm_button(
+                    "sign-out-confirm",
+                    t("Confirm sign out"),
+                    theme,
+                    cx.listener(|view, _, _, cx| view.sign_out(cx)),
+                ))
+        } else {
+            div().flex().flex_row().items_center().child(danger_button(
                 "sign-out",
                 t("Sign out"),
                 theme,
-                cx.listener(|view, _, _, cx| view.sign_out(cx)),
+                cx.listener(|view, _, _, cx| {
+                    view.confirm_sign_out = true;
+                    cx.notify();
+                }),
             ))
+        };
+
+        let column = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .max_w(px(READING_MAX_WIDTH))
+            .px(px(PAGE_GUTTER))
+            .py(px(SPACE_6))
+            .child(page_heading(
+                t("Account"),
+                t("Manage the signed-in server and user."),
+                theme,
+            ))
+            .child(section_card(
+                t("Signed-in account"),
+                Some(t("The server and user this window is using.")),
+                account_rows,
+                theme,
+            ))
+            .child(section_card(
+                t("Change password"),
+                Some(t("The new password takes effect immediately.")),
+                password_rows,
+                theme,
+            ))
+            .child(section_card(
+                t("Session"),
+                Some(t("Signing out keeps this server saved on this device.")),
+                vec![control_row(
+                    t("Sign out of this account"),
+                    sign_out_control.into_any_element(),
+                    theme,
+                )],
+                theme,
+            ));
+
+        div()
+            .id("account-scroll")
+            .flex()
+            .flex_row()
+            .justify_center()
+            .size_full()
+            .overflow_y_scroll()
+            .child(column)
             .into_any_element()
     }
 }
@@ -846,7 +2070,7 @@ mod tests {
     };
 
     /// The URL the tests point at. Never reached: every assertion here is on
-    /// request construction or on locally-built state, not on a live server.
+    /// locally-built state, not on a live server.
     const HOST: &str = "http://127.0.0.1:9/";
 
     /// A session with no settings file, so nothing is written to the user's
@@ -855,96 +2079,113 @@ mod tests {
         Nav::new(SharedRouter::new(Route::AddServer), Session::detached())
     }
 
-    // These two are `gpui::test` because they read a view's own state through a
+    // These are `gpui::test` because they read a view's own state through a
     // `TestAppContext`. Everything below that builds a `JellyfinClient` is a plain
     // `#[test]`: gpui's test scheduler panics when a thread other than the test's
     // moves, and the client's tokio runtime thread qualifies — so a client built
     // inside `gpui::test` fails the whole binary at random.
     #[gpui::test]
-    fn the_form_starts_on_jellyfin(cx: &mut TestAppContext) {
-        // Existing accounts resolve to Jellyfin (`Account::server_type`), so the
-        // form must agree or a migration-free upgrade would offer Emby by default.
+    fn the_form_opens_on_the_gtk_defaults(cx: &mut TestAppContext) {
+        // account.ui lists Emby first and http:// first, and selects index 0 of
+        // both, so that is what the dialog shows before the user touches it.
         cx.update(|cx| Theme::set(cx, Theme::for_mode(crate::theme::Mode::Dark)));
         let view = cx.update(|cx| cx.new(|cx| AddServerView::new(detached_nav(), cx)));
-        assert_eq!(
-            view.read_with(cx, |view, _| view.server_type),
-            ServerType::Jellyfin
-        );
-    }
-
-    #[test]
-    fn selecting_emby_switches_the_protocol_and_rebuilds_the_client() {
-        // The construction `probe` and `sign_in` perform, with the same argument
-        // the view holds. Deliberately a plain test: building a client spawns
-        // nothing, but the client cache and HTTP stack do, and a `gpui::test`
-        // fails the whole binary when any other thread moves — see the note on
-        // `the_form_starts_on_jellyfin`.
-        for (selection, expected_path) in [
-            (
-                ServerType::Emby,
-                "http://127.0.0.1:9/emby/System/Info/Public",
-            ),
-            (
-                ServerType::Jellyfin,
-                "http://127.0.0.1:9/System/Info/Public",
-            ),
-        ] {
-            let client = JellyfinClient::new(normalize_server_url(HOST).unwrap(), selection)
-                .expect("a normalized URL must build a client");
-            assert_eq!(client.server_type(), selection);
-            assert_eq!(client.is_emby(), selection == ServerType::Emby);
-            // The base path is the first thing that differs, so it is what a
-            // wrong selection breaks before any credential is sent.
-            assert_eq!(
-                client.resolve_url("System/Info/Public").unwrap().as_str(),
-                expected_path,
-                "the probe path must follow the selected protocol"
-            );
-        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.server_type, ServerType::Emby);
+            assert_eq!(view.scheme, Scheme::Http);
+            assert!(view.editing.is_none());
+            assert_eq!(view.title(), t("Add a New Server"));
+        });
     }
 
     #[gpui::test]
-    fn switching_protocol_invalidates_a_probe_for_the_old_one(cx: &mut TestAppContext) {
-        // The probe is protocol-specific, so a result fetched under Jellyfin must
-        // not keep the credential fields open after the user switches to Emby —
-        // that would sign in against a base path the probe never validated.
+    fn the_password_field_is_masked_until_the_eye_is_pressed(cx: &mut TestAppContext) {
         cx.update(|cx| Theme::set(cx, Theme::for_mode(crate::theme::Mode::Dark)));
         let view = cx.update(|cx| cx.new(|cx| AddServerView::new(detached_nav(), cx)));
-
         view.update(cx, |view, cx| {
-            view.server = Load::Ready(PublicServerInfo {
-                server_name: "probe".into(),
-                version: "10.9.0".into(),
-                ..PublicServerInfo::default()
+            view.password.update(cx, |input, cx| {
+                input.set_text("hunter2", cx);
             });
-            view.probed = true;
-            view.set_server_type(ServerType::Emby, cx);
-        });
-
-        view.update(cx, |view, _| {
-            assert!(!view.probed, "the old protocol's probe must not stay valid");
-            assert!(matches!(view.server, Load::Idle));
+            assert!(view.password.read(cx).is_secret());
+            view.toggle_password_visibility(cx);
+            assert!(!view.password.read(cx).is_secret());
+            // Masking is a display property: the stored text is untouched.
+            assert_eq!(view.password.read(cx).text(), "hunter2");
         });
     }
 
     #[test]
-    fn the_probe_hint_names_the_selected_protocol() {
-        // The hint is built from the selection rather than hardcoded, so an Emby
-        // user is not told to enter a Jellyfin URL.
-        let jellyfin = t_fmt(
-            "Enter the URL of your {product} server.",
-            &[("product", ServerType::Jellyfin.display_name())],
-        );
-        let emby = t_fmt(
-            "Enter the URL of your {product} server.",
-            &[("product", ServerType::Emby.display_name())],
-        );
-        assert!(jellyfin.contains("Jellyfin"), "{jellyfin}");
-        assert!(emby.contains("Emby"), "{emby}");
-        assert_ne!(jellyfin, emby);
-        // With no catalog installed the msgid survives with the placeholder
-        // substituted; a translated catalog keeps the literal in the same place.
-        assert!(!jellyfin.contains("{product}"), "{jellyfin}");
+    fn address_round_trip_preserves_proxy_prefix() {
+        let (scheme, host, port) = Scheme::from_url("https://media.example.org:8443/jellyfin/");
+        let url = AddServerView::server_url(scheme, &host, &port).unwrap();
+        assert_eq!(url.as_str(), "https://media.example.org:8443/jellyfin/");
+        assert!(AddServerView::server_url(scheme, &host, "65536").is_none());
+    }
+
+    #[test]
+    fn a_pasted_url_is_split_into_scheme_host_and_port() {
+        // GTK's `on_server_entry_changed` did this, so a user pasting a full URL
+        // does not end up with `http://https://…` on submit.
+        let (scheme, host, port) =
+            Scheme::from_url("https://media.example.com:8920/web/index.html");
+        assert_eq!(scheme, Scheme::Https);
+        assert_eq!(host, "media.example.com");
+        assert_eq!(port, "8920");
+
+        let (scheme, host, port) = Scheme::from_url("http://10.0.0.2");
+        assert_eq!(scheme, Scheme::Http);
+        assert_eq!(host, "10.0.0.2");
+        assert_eq!(port, "");
+
+        // A bare host is not a URL; the field is only split when it carries one.
+        let (_, host, _) = Scheme::from_url("not a url");
+        assert_eq!(host, "");
+    }
+
+    #[test]
+    fn the_eye_starts_closed_and_the_scheme_ports_are_gtk_s() {
+        assert_eq!(Scheme::Http.label(), "http://");
+        assert_eq!(Scheme::Https.label(), "https://");
+        assert_eq!(Scheme::Http.default_port(), "80");
+        assert_eq!(Scheme::Https.default_port(), "443");
+        assert_eq!(Scheme::Http.other(), Scheme::Https);
+        assert_eq!(Scheme::Https.other(), Scheme::Http);
+    }
+
+    #[test]
+    fn partial_accounts_keep_their_missing_fields_visible() {
+        // Persistence has always decoded partial accounts; the row must say which
+        // parts are missing instead of rendering blank lines.
+        let account = Account::default();
+        assert_eq!(account_display_name(&account), t("Unnamed server"));
+        assert_eq!(account_subtitle(&account), t("Unknown user"));
+    }
+
+    #[test]
+    fn an_account_without_a_url_or_token_is_not_switchable() {
+        // This is the local half of the error state: no request is attempted for
+        // an account the client cannot be built from.
+        let usable = Account {
+            server_url: HOST.into(),
+            access_token: "token".into(),
+            ..Account::default()
+        };
+        assert!(account_is_usable(&usable));
+        assert!(!account_is_usable(&Account {
+            server_url: String::new(),
+            access_token: "token".into(),
+            ..usable.clone()
+        }));
+        assert!(!account_is_usable(&Account {
+            server_url: HOST.into(),
+            access_token: String::new(),
+            ..usable.clone()
+        }));
+        assert!(!account_is_usable(&Account {
+            server_url: "not a server".into(),
+            access_token: "token".into(),
+            ..usable
+        }));
     }
 
     #[test]
@@ -993,6 +2234,25 @@ mod tests {
         );
         // Ids are stable and locale-free no matter what the label becomes.
         assert!(!protocol_id(ServerType::Jellyfin).contains("Jellyfin"));
+    }
+
+    #[gpui::test]
+    fn the_edit_request_is_consumed_once(cx: &mut TestAppContext) {
+        // The dialog reads the account to prefill from a global; a second read must
+        // not resurrect it, or reopening "Add Server" would edit the last account.
+        cx.update(|cx| {
+            let account = Account {
+                server_url: HOST.into(),
+                server_name: "home".into(),
+                ..Account::default()
+            };
+            request_edit(Some(account), cx);
+            assert_eq!(
+                take_edit_request(cx).map(|taken| taken.server_name),
+                Some("home".to_string())
+            );
+            assert!(take_edit_request(cx).is_none());
+        });
     }
 
     #[test]

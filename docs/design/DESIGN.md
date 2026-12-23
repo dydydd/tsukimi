@@ -1,7 +1,7 @@
 # Cinematic Desktop — DESIGN.md
 
 > Cross-platform Cinematic Media Player Design System
-> Version: 1.0
+> Version: 1.1
 > Platforms: Windows / Linux / macOS
 > Design Inspiration: Apple TV + Infuse
 > Application: Emby / Jellyfin Desktop Client
@@ -76,6 +76,15 @@ The interface should use neutral dark backgrounds to allow movie posters and bac
 | danger | #EF4444 | Errors and destructive actions |
 
 Accent colors should remain restrained. Do not introduce excessive colorful gradients or neon effects.
+
+The default palette is the dark one with the neutral accent. A tinted accent is
+opt-in: a coloured default makes every screen look like a different product, and
+artwork — not chrome — is where colour belongs.
+
+Theme mode and accent colour apply live: a change in Settings repaints the open
+window through the `Theme` global, so no view may cache a palette it cannot
+refresh. The window titlebar is the one exception — client-side decorations are
+decided when the window is created, so that toggle still needs a reopen.
 
 ### 2.2 Typography
 
@@ -165,6 +174,24 @@ Layout structure:
 - Floating Controls: Contextual actions and playback controls.
 - Overlay Layer: Dialogs, menus and notifications.
 
+The window has two states, and a page belongs to exactly one of them:
+
+- **Browsing** — top navigation, content, and, while something is playing, a
+  minimised player bar floating above the bottom edge.
+- **Playing** — the player takes the whole window. No navigation bar above the
+  picture, no content behind it. Controls auto-hide over the video.
+
+Moving between the two never interrupts the stream: the same playback session
+simply changes what is on screen.
+
+One page, one title. A screen titles itself as part of its own composition; the
+navigation bar says where you are and the page says what it is. Do not repeat a
+route name in a second header above the content.
+
+Reading-width pages (settings, forms, dialogs) are bounded to a centred column
+of roughly 920 px. Full-bleed forms read as an unfinished layout, not as a
+feature.
+
 ### 3.2 Top Navigation
 
 The navigation bar should be compact and visually unobtrusive.
@@ -187,6 +214,15 @@ Navigation requirements:
 - Navigation should remain visually secondary to content.
 - Support responsive behavior when the window becomes narrow.
 - Avoid unnecessary borders and heavy backgrounds.
+
+Details:
+
+- History (back / forward) lives in the bar, next to the brand, not in a second
+  header above the content.
+- The current section is marked by text colour and a 2 px underline, not by a
+  filled pill: a permanent highlight competes with artwork for attention.
+- Settings is a gear icon at the right edge. A label that never changes what it
+  does is only width.
 
 ### 3.3 Responsive Window Behavior
 
@@ -232,6 +268,17 @@ Visual behavior:
 - Keep text readable.
 - Avoid placing excessive information over artwork.
 - Use subtle transitions between featured titles.
+
+Fallback when an item has no backdrop — which is common on a small library, and
+is the normal case for a first run:
+
+- Use a compact band with a soft gradient and the poster beside the text rather
+  than an empty black rectangle.
+- The layout must still read as a hero: title, metadata, two-line overview,
+  Play and Details.
+
+Featured titles switch through a row of thumbnails below the hero (at most six),
+preferring items that do have a backdrop.
 
 ### 4.2 Continue Watching
 
@@ -359,6 +406,15 @@ Layout:
 10. Audio and subtitle information.
 11. Cast and crew.
 12. Recommendations.
+
+The poster sits beside the title block over the backdrop rather than being
+dropped: the detail page of a film should show the film's own artwork even when
+the server has no backdrop for it. Without a backdrop the hero is a compact band
+with the poster and the text side by side.
+
+Administrative actions (identify, edit metadata, missing episodes) belong in an
+overflow menu behind the primary actions, not beside them. They are used rarely
+and should not compete with Play.
 
 ### 6.2 TV Show Details
 
@@ -520,6 +576,36 @@ Full-screen playback should:
 | L | Next seek interval |
 
 Shortcuts must not conflict with platform-specific system shortcuts.
+
+Esc has one more step, in this order: leave full screen, close an open menu,
+then minimise the player back to the library.
+
+### 8.7 Minimised Playback
+
+Playback has two presentations of one session:
+
+**Full player** — the whole window, as described above. It is what pressing Play
+opens, and it takes keyboard focus so Space, the arrows and Esc work without
+clicking the picture first. A top strip carries the way back out (Minimize) and
+the title.
+
+**Minimised bar** — a floating 64 px row above the bottom edge while the user
+browses:
+
+- Play / pause.
+- Title over a hairline progress line.
+- Position / duration.
+- Expand (back to the full player).
+- Close (stop playback and remove the bar).
+
+The bar is a control surface, never a video surface: a picture scaled into a
+64 px strip is unreadable, and the full player's control row does not fit in one.
+While minimised, the renderer is not pumped — audio and position continue, and
+frames cost nothing.
+
+A stream that fails to start stays minimised: the bar reports the reason and can
+be dismissed. A full-window error pane over a library the user was browsing is a
+worse answer.
 
 ---
 
@@ -739,6 +825,9 @@ Missing artwork:
 Playback failure:
 - Explain the problem.
 - Offer a retry or another available version when appropriate.
+- Report it where the user is, not in a full-window pane: a stream that never
+  started leaves the library visible and says what went wrong in the minimised
+  bar (see §8.7).
 
 ---
 

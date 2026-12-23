@@ -166,8 +166,10 @@ mod tests {
         assert_eq!(settings.window.width, -1);
         assert_eq!(settings.window.height, -1);
         assert!(settings.window.is_force_window);
-        assert_eq!(settings.theme.mode, ThemeMode::Auto);
+        assert!(!settings.window.client_side_decorations);
+        assert_eq!(settings.theme.mode, ThemeMode::Dark);
         assert_eq!(settings.theme.accent_color, "#AEB5FA");
+        assert!(!settings.theme.use_custom_accent_color);
         assert!(settings.library.daily_recommend);
         assert_eq!(settings.library.item_text_display, ItemTextDisplay::Compact);
         assert_eq!(settings.video.scale, VideoScale::Lanczos);
@@ -212,6 +214,10 @@ mod tests {
 
         assert_eq!(settings.window.width, 1920);
         assert_eq!(settings.window.height, -1, "missing key keeps its default");
+        assert!(
+            !settings.window.client_side_decorations,
+            "an older file keeps the platform titlebar"
+        );
         assert!(settings.danmaku.enabled);
         assert!(
             (settings.danmaku.mpv_opacity - 0.7).abs() < f64::EPSILON,

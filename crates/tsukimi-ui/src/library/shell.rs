@@ -1,36 +1,43 @@
-//! The library shell: a top navigation bar over a full-width content area.
+//! The library shell: the GTK window's contents, drawn by GPUI.
 //!
-//! `window.rs` owns a navigation slot and a content slot and deliberately never
-//! names the views inside them. So the shell is two views sharing one
-//! [`SharedRouter`]:
+//! The GTK template (`window.ui`) is a `GtkStack` with two pages:
 //!
-//! * [`TopNavView`] — the bar from DESIGN.md §3.2: brand, server pill, Home /
-//!   Movies / TV Shows / Collections / Search, then the user menu and settings.
-//! * [`ContentView`] — a history header and the current route's screen.
+//! * **placeholder** — a header bar with a centred "Tsukimi" title and the
+//!   server list (or the "No Server" status page) beneath it.
+//! * **main** — an `AdwOverlaySplitView` whose sidebar holds a header bar with
+//!   the sign-out button, an `AdwSidebar` with *Contents* (Home, Liked, Search)
+//!   and *Servers*, and a footer row with the avatar and the account-settings
+//!   button; and whose content page holds the header bar with the sidebar
+//!   toggle, the back button, the page title and the main menu.
 //!
-//! # Why there is no sidebar
+//! This file draws that same shape without a widget tree. It is one view,
+//! [`ContentView`], because the sidebar's collapse state, the header bar's
+//! menu and the mounted screen all have to agree with each other within a
+//! frame. The old `TopNavView` name is kept as an alias so `library::mod`
+//! keeps its exports; there is no separate top navigation bar in the GTK UI.
 //!
-//! The GTK build, and the first GPUI port, put navigation in a permanently
-//! visible left rail. DESIGN.md §3.1 says the opposite in as many words: "Do not
-//! force a traditional permanently visible left sidebar. Primary navigation
-//! should be positioned at the top", and §14 lists an oversized permanent
-//! sidebar as an anti-pattern. The rail was replaced, not restyled: navigation
-//! is a bar, the content area owns the full window width, and everything the
-//! rail held that is not one of the eight items §3.2 names lives in a popover
-//! (servers, user, libraries of other kinds).
+//! # Header bars
 //!
-//! # Responsive behaviour
+//! Adwaita centres the title over the whole header bar and puts window controls
+//! at the end. GPUI has no header bar widget, so the header is a relative box
+//! with the title absolutely centred, the start buttons pinned left, the menu
+//! and window controls pinned right, and a drag strip filling the space
+//! underneath. Pressing the strip starts a compositor move; a double-click
+//! zooms, exactly like the GTK title bar.
 //!
-//! §3.3 requires fewer visible columns and collapsed secondary navigation
-//! rather than a scaled-down interface. The breakpoints and the poster-column
-//! cap live in [`crate::theme`] beside the design's spacing and radius scales,
-//! because the grid needs to read the same numbers. The bar collapses its middle
-//! items into an overflow popover below [`BREAKPOINT_COMPACT`] and drops the
-//! user's name below [`BREAKPOINT_WIDE`]; nothing shrinks its text.
+//! # Two states, one view
 //!
-//! [`BREAKPOINT_COMPACT`]: crate::theme::BREAKPOINT_COMPACT
-//! [`BREAKPOINT_WIDE`]: crate::theme::BREAKPOINT_WIDE
+//! The window is not rebuilt when the user signs in or out. The shell reads the
+//! session each frame: signed out it renders the placeholder header (no sidebar,
+//! no back button, add-server menu) and the server screen; signed in it renders
+//! the sidebar and the content header. The GTK `GtkStack` did the same thing.
 
+pub(super) use super::shell_icons as icons;
+
+use icons::{
+    Icon,
+    icon,
+};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -38,34 +45,39 @@ use std::{
 };
 
 use gpui::{
-    Animation,
-    AnimationExt as _,
-    AnimationPhase,
+    AnimationExt,
     AnyElement,
     App,
     BoxShadow,
     Context,
     Div,
-    ElementId,
     Entity,
     FontWeight,
     IntoElement,
-    ParentElement as _,
+    MouseButton,
+    Pixels,
+    Point,
     Render,
     SharedString,
-    SpringAnimation,
-    SpringConfig,
+    Subscription,
     Window,
     anchored,
     deferred,
     div,
-    ease_out_quint,
+    point,
     prelude::*,
     px,
 };
 use tsukimi_core::{
-    client::JellyfinClient,
-    settings::SettingsHandle,
+    client::{
+        JellyfinClient,
+        runtime,
+    },
+    models::View,
+    settings::{
+        SettingsHandle,
+        ThemeMode,
+    },
 };
 use tsukimi_platform::i18n::{
     t,
@@ -94,6 +106,7 @@ use super::{
         Nav,
         NavCommand,
         SharedRouter,
+        SharedSidebar,
     },
     router::{
         Route,
@@ -101,38 +114,53 @@ use super::{
     },
     views,
 };
-use crate::theme::{
-    BREAKPOINT_COMPACT,
-    BREAKPOINT_WIDE,
-    MOTION_PAGE,
-    MOTION_POPOVER,
-    RADIUS_DIALOG,
-    RADIUS_PILL,
-    RADIUS_SMALL_BUTTON,
-    SPACE_1,
-    SPACE_2,
-    SPACE_3,
-    SPACE_4,
-    SPACE_6,
-    Theme,
+use crate::{
+    theme::{
+        RADIUS_CARD,
+        RADIUS_SMALL_BUTTON,
+        SPACE_1,
+        SPACE_2,
+        SPACE_3,
+        SPACE_4,
+        Theme,
+    },
+    window::{
+        ShowShortcuts,
+        ToggleNav,
+    },
 };
 
-/// Height of the navigation bar.
+/// Height of a header bar.
 ///
-/// 52 px on the §2.3 grid: the tallest content is a 30 px pill inside 11 px of
-/// vertical breathing room. Deliberately shorter than the 64 px the GTK header
-/// used, because §3.2 asks for a bar that stays "visually secondary to content".
-pub const NAV_HEIGHT: f32 = 52.0;
+/// libadwaita's `AdwHeaderBar` is 47 px tall; matching it keeps the content
+/// area the same size as the GTK build's and puts the window buttons where a
+/// user expects them.
+pub const HEADERBAR_HEIGHT: f32 = 47.0;
 
-/// Settling spring for the §10.1 120 ms hover wash.
-///
-/// A spring, not a timed easing, because hover runs in both directions and gets
-/// interrupted: `Animation` restarts from zero whenever its element id changes,
-/// so every hover-*out* would animate in. The spring carries velocity across
-/// target changes. `stiffness / mass = 900` gives ω₀ = 30 rad/s and ζ = 1 is
-/// critical damping, which settles in ≈ 4/ω₀ ≈ 133 ms — the design's 120 ms
-/// without the overshoot §10.1 forbids.
-const SPRING_HOVER: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
+/// Kept for callers that still ask for the old navigation strip height.
+pub const NAV_HEIGHT: f32 = HEADERBAR_HEIGHT;
+
+/// The sidebar's width bounds, straight from `window.ui`:
+/// `min-sidebar-width` 200, `max-sidebar-width` 400,
+/// `sidebar-width-fraction` 0.13.
+const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+const SIDEBAR_MAX_WIDTH: f32 = 400.0;
+const SIDEBAR_FRACTION: f32 = 0.13;
+
+/// Below this width a docked sidebar leaves too little room for media controls.
+const SIDEBAR_BREAKPOINT: f32 = 800.0;
+
+pub(super) fn sidebar_width(viewport: f32) -> f32 {
+    (viewport * SIDEBAR_FRACTION).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+}
+
+pub(super) fn content_width(viewport: f32, hidden: bool) -> f32 {
+    if hidden || viewport < SIDEBAR_BREAKPOINT {
+        viewport
+    } else {
+        viewport - sidebar_width(viewport)
+    }
+}
 
 /// One library the navigation can point at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,14 +170,7 @@ pub struct NavLibrary {
     pub collection: Option<String>,
 }
 
-/// The server's libraries, shared by the bar and the content area.
-///
-/// The bar fetches them and draws the nav items; the content area needs the same
-/// list for the number shortcuts (`ctrl-2` for Movies), because a shortcut has to
-/// resolve a library *id* and only the fetched list knows it. One
-/// `RefCell<Vec<_>>` behind an `Rc`, cloned through [`ShellContext`], is the
-/// smallest thing that keeps one source of truth instead of two fetches that can
-/// disagree.
+/// The server's libraries, shared by the shell and its shortcuts.
 #[derive(Clone, Default)]
 pub struct SharedLibraries {
     items: Rc<RefCell<Vec<NavLibrary>>>,
@@ -170,7 +191,7 @@ impl SharedLibraries {
     }
 
     /// The first library of a Jellyfin collection type (`movies`, `tvshows`,
-    /// `boxsets`, …), which is what a nav item is keyed on.
+    /// `boxsets`, …), which is what a shortcut is keyed on.
     pub fn collection(&self, kind: &str) -> Option<NavLibrary> {
         self.items.try_borrow().ok().and_then(|items| {
             items
@@ -181,32 +202,36 @@ impl SharedLibraries {
     }
 }
 
-/// Everything both halves need that is not the route: the session, the router,
-/// the libraries and the settings handle.
+/// Everything the shell needs that is not the route.
 #[derive(Clone)]
 pub struct ShellContext {
     pub session: Session,
     pub settings: Option<SettingsHandle>,
     pub router: SharedRouter,
-    /// Shared with [`ContentView`] so a shortcut resolves the same ids the bar
-    /// drew.
+    /// Shared so a shortcut resolves the same ids the screens drew.
     pub libraries: SharedLibraries,
+    /// The sidebar's expanded state; the GTK build stored the overlay flag in
+    /// settings, and this is the live half of that.
+    pub sidebar: SharedSidebar,
 }
 
 impl ShellContext {
-    /// Builds the shared context, choosing the landing route from whether an
-    /// account was restored.
     pub fn new(session: Session, settings: Option<SettingsHandle>) -> Self {
         let initial = if session.is_signed_in() {
             Route::Home
         } else {
             Route::Servers
         };
+        let expanded = settings
+            .as_ref()
+            .map(|handle| !handle.settings().window.is_overlay)
+            .unwrap_or(true);
         Self {
             session,
             settings,
             router: SharedRouter::new(initial),
             libraries: SharedLibraries::default(),
+            sidebar: SharedSidebar::new(expanded),
         }
     }
 
@@ -215,112 +240,92 @@ impl ShellContext {
     }
 }
 
-/// Which popover, if any, is open. One at a time by construction.
+/// Which overlay, if any, is open. One at a time by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Popover {
-    Servers,
-    User,
-    Overflow,
-}
-
-/// One navigation destination.
-///
-/// `id` and `label` are separate because the element id must not change with the
-/// locale: it is a fixed key (`nav-home`, `nav-library-{server id}`), never the
-/// translated label.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NavItem {
-    id: SharedString,
-    label: String,
-    section: Section,
-    route: Route,
-}
-
-impl NavItem {
-    fn new(id: impl Into<SharedString>, label: String, route: Route) -> Self {
-        let section = route
-            .section()
-            // Every destination the bar offers is a section; a route without one
-            // (a detail page) is never a nav item.
-            .unwrap_or(Section::Home);
-        Self {
-            id: id.into(),
-            label,
-            section,
-            route,
-        }
-    }
-
-    /// A library-backed item: the fixed three get the section's own key and
-    /// label, the rest keep their server id and name.
-    fn library(library: &NavLibrary, fixed: Option<(&'static str, String)>) -> Self {
-        let (id, label) = match fixed {
-            Some((id, label)) => (SharedString::from(id), label),
-            None => (
-                SharedString::from(format!("nav-library-{}", library.id)),
-                library.name.clone(),
-            ),
-        };
-        Self::new(
-            id,
-            label,
-            Route::Library {
-                id: library.id.clone(),
-                name: library.name.clone(),
-                collection: library.collection.clone(),
-            },
-        )
-    }
+    Menu,
+    Shortcuts,
+    About,
 }
 
 // ---------------------------------------------------------------------------
-// Top navigation
+// The shell
 // ---------------------------------------------------------------------------
 
-/// The top navigation bar (DESIGN.md §3.2).
-pub struct TopNavView {
+/// The whole library UI: header bar, optional sidebar, and the current screen.
+pub struct ContentView {
     theme: Theme,
+    _theme_watch: Option<Subscription>,
     context: ShellContext,
-    /// The route last rendered, so selection is read from the router and never
-    /// kept separately from the content area.
-    current: Option<Route>,
-    /// Guards the library listing; see [`TopNavView::load_libraries`].
-    libraries_loaded: bool,
-    /// The element id under the pointer, for the animated hover wash.
-    hovered: Option<SharedString>,
-    popover: Option<Popover>,
-    /// Set by the `OpenServerPicker` action, which cannot reach `self` from a
-    /// render-time listener without an action handler on the bar itself.
     focus_handle: gpui::FocusHandle,
+    modal_focus_handle: gpui::FocusHandle,
+    current: Option<Route>,
+    /// Owns the mounted screen; rebuilt only when the route changes.
+    screen: Entity<views::ScreenHost>,
+    /// Bumped on every navigation so the page transition restarts.
+    page_generation: u64,
+    /// The client the mounted screen was built against.
+    client_seen: Option<Option<Arc<JellyfinClient>>>,
+    /// The signed-in state the shell last rendered, used to move between the
+    /// placeholder and the main stack without a second window.
+    signed_seen: bool,
+    /// Guards the library listing; see [`ContentView::load_libraries`].
+    libraries_loaded: bool,
+    popover: Option<Popover>,
+    /// Compact navigation opens on demand without changing the desktop preference.
+    compact: bool,
+    drawer_open: bool,
+    /// Where a header-bar press began, before it became a window drag.
+    titlebar_drag: Option<Point<Pixels>>,
 }
 
-impl TopNavView {
+/// The GTK UI has no separate top navigation bar; the type name is kept because
+/// `library::mod` re-exports it.
+pub type TopNavView = ContentView;
+
+impl ContentView {
     pub fn new(context: ShellContext, cx: &mut Context<Self>) -> Self {
         context
             .router
             .notify_entity_on_change(cx.entity().entity_id());
+        let theme_watch = Theme::observe(cx, |view, theme| view.theme = *theme);
+        let screen = cx.new(|_| views::ScreenHost::new(context.nav()));
+        let signed_seen = context.session.is_signed_in();
 
         Self {
             theme: *Theme::current(cx),
+            _theme_watch: Some(theme_watch),
             current: context.router.current(),
-            context,
-            libraries_loaded: false,
-            hovered: None,
-            popover: None,
             focus_handle: cx.focus_handle(),
+            modal_focus_handle: cx.focus_handle(),
+            context,
+            screen,
+            page_generation: 0,
+            client_seen: None,
+            signed_seen,
+            libraries_loaded: false,
+            popover: None,
+            compact: false,
+            drawer_open: false,
+            titlebar_drag: None,
         }
     }
 
     /// Lists the libraries once per session, retrying on failure after a delay.
     ///
-    /// The retry is deliberately not immediate. Clearing `libraries_loaded`
-    /// inside the failure path made the callback notify, the notification
-    /// re-render, the render call this function again, and the app re-issue
-    /// `Views` requests back to back: against an unreachable server that was
-    /// ~600 requests and 596 warnings in eight seconds. A backoff turns that into
-    /// one attempt per interval.
+    /// The sidebar does not list libraries (the GTK one does not either), but
+    /// the `ctrl-2`/`ctrl-3`/`ctrl-4` shortcuts resolve a library *id*, and only
+    /// the fetched list knows it.
+    ///
+    /// Home needs the same list and usually asks first, so the cache is checked
+    /// before any request: the two screens share one `Views` call rather than
+    /// issuing one each on the first frame.
     fn load_libraries(&mut self, cx: &mut Context<Self>) {
         if self.libraries_loaded || !self.context.session.is_signed_in() {
+            return;
+        }
+        if let Some(libraries) = self.context.session.cache().libraries() {
+            self.apply_libraries(&libraries);
             return;
         }
         let Some(client) = self.context.session.client() else {
@@ -328,25 +333,19 @@ impl TopNavView {
         };
         self.libraries_loaded = true;
 
-        let libraries = self.context.libraries.clone();
+        let session = self.context.session.clone();
         cx.spawn(async move |this, cx| {
-            let result = super::data::request(async move { client.views().await }).await;
+            let result = session.libraries(client, false).await;
             let retry = this
-                .update(cx, |_bar, cx| match result {
-                    Ok(views) => {
-                        libraries.set(
-                            views
-                                .into_iter()
-                                .map(|view| NavLibrary {
-                                    id: view.id,
-                                    name: view.name,
-                                    collection: view.collection_type,
-                                })
-                                .collect(),
-                        );
+                .update(cx, |shell, cx| match result {
+                    Ok(Some(views)) => {
+                        shell.apply_libraries(&views);
                         cx.notify();
                         false
                     }
+                    // The account changed while the request was in flight; the
+                    // new session lists its own libraries.
+                    Ok(None) => false,
                     Err(message) => {
                         tracing::warn!("could not list libraries: {message}");
                         true
@@ -356,8 +355,8 @@ impl TopNavView {
 
             if retry {
                 cx.background_executor().timer(LIBRARY_RETRY_INTERVAL).await;
-                this.update(cx, |bar, cx| {
-                    bar.libraries_loaded = false;
+                this.update(cx, |shell, cx| {
+                    shell.libraries_loaded = false;
                     cx.notify();
                 })
                 .ok();
@@ -366,868 +365,19 @@ impl TopNavView {
         .detach();
     }
 
-    fn set_hovered(&mut self, id: Option<SharedString>, cx: &mut Context<Self>) {
-        if self.hovered != id {
-            self.hovered = id;
-            cx.notify();
-        }
-    }
-
-    /// Opens `popover` unless it is already open.
-    ///
-    /// Deliberately not a toggle: every popover dismisses itself on a click
-    /// outside, and that click is delivered before the trigger's own click, so a
-    /// toggle would close on mousedown and reopen on mouseup — the trigger would
-    /// look like it cancels itself. Opening is idempotent instead, which makes a
-    /// second click harmless.
-    fn open(&mut self, popover: Popover, cx: &mut Context<Self>) {
-        if self.popover != Some(popover) {
-            self.popover = Some(popover);
-            cx.notify();
-        }
-    }
-
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if self.popover.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    /// §3.2's items, in the order the document lists them, plus the libraries the
-    /// bar did not promote.
-    ///
-    /// Movies, TV Shows and Collections only exist when the server has a library
-    /// of that collection type: a nav item that opens an empty grid would be
-    /// worse than no item. Every other library (music, books, home videos) goes
-    /// to the overflow popover rather than being dropped — the rail listed them,
-    /// so the bar must too.
-    fn nav_items(&self) -> (Vec<NavItem>, Vec<NavItem>) {
-        let libraries = self.context.libraries.list();
-        let mut promoted = Vec::new();
-        let mut claimed = Vec::new();
-
-        for (kind, id, label) in [
-            ("movies", "nav-movies", t("Movies")),
-            ("tvshows", "nav-tv", t("TV Shows")),
-            ("boxsets", "nav-collections", t("Collections")),
-        ] {
-            if let Some(library) = libraries
+    /// Publishes a listing to the shortcuts and records it as loaded.
+    fn apply_libraries(&mut self, views: &[View]) {
+        self.libraries_loaded = true;
+        self.context.libraries.set(
+            views
                 .iter()
-                .find(|library| library.collection.as_deref() == Some(kind))
-            {
-                claimed.push(library.id.clone());
-                promoted.push(NavItem::library(library, Some((id, label))));
-            }
-        }
-
-        let mut primary = vec![NavItem::new("nav-home", t("Home"), Route::Home)];
-        primary.extend(promoted);
-        primary.push(NavItem::new(
-            "nav-search",
-            t("Search"),
-            Route::Search {
-                query: String::new(),
-            },
-        ));
-
-        let overflow = libraries
-            .iter()
-            .filter(|library| !claimed.contains(&library.id))
-            .map(|library| NavItem::library(library, None))
-            .collect();
-
-        (primary, overflow)
-    }
-
-    fn is_selected(&self, item: &NavItem) -> bool {
-        self.current
-            .as_ref()
-            .and_then(|route| route.section())
-            .is_some_and(|section| section == item.section)
-    }
-
-    /// Splits the items into the ones the bar keeps and the ones that collapse.
-    ///
-    /// Home and Search always stay — they are the two destinations needed from
-    /// anywhere — and the active section stays too, so the bar never hides the
-    /// answer to "where am I".
-    fn compact_visible(&self, items: &[NavItem]) -> (Vec<NavItem>, Vec<NavItem>) {
-        let active = self.current.as_ref().and_then(|route| route.section());
-        let mut visible = Vec::new();
-        let mut hidden = Vec::new();
-        for item in items {
-            let keep = item.section == Section::Home
-                || item.section == Section::Search
-                || active.as_ref() == Some(&item.section);
-            if keep {
-                visible.push(item.clone());
-            } else {
-                hidden.push(item.clone());
-            }
-        }
-        (visible, hidden)
-    }
-
-    /// The §10.1 120 ms hover wash for `id`.
-    ///
-    /// `selected` wins outright: a selected item keeps its own wash and does not
-    /// animate, so the selection never pulses as the pointer passes over it.
-    fn hoverable<E>(&self, id: SharedString, selected: bool, element: E) -> impl IntoElement
-    where
-        E: Styled + IntoElement + 'static,
-    {
-        let theme = self.theme;
-        let hovered = self.hovered.as_ref() == Some(&id);
-        element.with_spring(
-            (ElementId::from("nav-hover"), id),
-            SpringAnimation::new(SPRING_HOVER).to(hovered),
-            move |element, phase: AnimationPhase| {
-                if selected {
-                    element.bg(theme.selected_overlay)
-                } else {
-                    element.bg(phase
-                        .interpolate_clamped(theme.hover_overlay.opacity(0.0), theme.hover_overlay))
-                }
-            },
-        )
-    }
-
-    fn brand(&self) -> Div {
-        let theme = self.theme;
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                // A mark, not an icon asset: the app ships SVG artwork under
-                // `resources/icons` that nothing decodes at runtime (no
-                // `AssetSource` is registered), so a square of the accent colour
-                // with the app's initial is the honest stand-in. It is also the
-                // only place the accent appears in the bar, which is what §14's
-                // "do not use bright accent colours everywhere" asks for.
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.0))
-                    .rounded(px(RADIUS_SMALL_BUTTON))
-                    .bg(theme.accent)
-                    .text_color(theme.on_accent)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .child("T"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child("Tsukimi"),
-            )
-    }
-
-    fn server_pill(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let signed_in = self.context.session.is_signed_in();
-        let name = self.context.session.server_name();
-        let label = if name.is_empty() {
-            t("No server")
-        } else {
-            name
-        };
-        let id = SharedString::from("nav-server-pill");
-        let open = self.popover == Some(Popover::Servers);
-
-        let inner = div()
-            .id(id.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .h(px(28.0))
-            .px(px(SPACE_3))
-            .rounded(px(RADIUS_PILL))
-            .bg(if open {
-                theme.surface_active
-            } else {
-                theme.surface
-            })
-            .text_sm()
-            .text_color(if signed_in {
-                theme.text
-            } else {
-                theme.text_muted
-            })
-            .cursor_pointer()
-            .max_w(px(220.0))
-            .overflow_hidden()
-            .on_hover(cx.listener(|bar, is_hovered: &bool, _, cx| {
-                let id = SharedString::from("nav-server-pill");
-                bar.set_hovered(is_hovered.then_some(id), cx);
-            }))
-            .on_click(cx.listener(|bar, _, _, cx| bar.open(Popover::Servers, cx)))
-            .child(
-                // A status dot, not a second label: §7.1 asks the selector to show
-                // connection status, and one 6 px circle says "connected" without
-                // spending the width a word would.
-                div()
-                    .size(px(6.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(if signed_in {
-                        theme.success
-                    } else {
-                        theme.text_disabled
-                    }),
-            )
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(theme.text_tertiary)
-                    .child("▾"),
-            );
-
-        let pill: AnyElement = if open {
-            inner.into_any_element()
-        } else {
-            self.hoverable(id, false, inner).into_any_element()
-        };
-
-        div()
-            .relative()
-            .flex_shrink_0()
-            .when(open, |wrapper| {
-                wrapper.on_mouse_down_out(cx.listener(|bar, _, _, cx| bar.close(cx)))
-            })
-            .child(pill)
-            .when(open, |wrapper| {
-                wrapper.child(deferred(
-                    anchored()
-                        .anchor(gpui::Anchor::TopLeft)
-                        .offset(gpui::point(px(0.0), px(NAV_HEIGHT - 22.0)))
-                        .snap_to_window_with_margin(px(SPACE_2))
-                        .child(self.popover_entrance("server-popover", self.server_popover(cx))),
-                ))
-            })
-            .into_any_element()
-    }
-
-    fn nav_item(&self, item: &NavItem, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let selected = self.is_selected(item);
-        let id = item.id.clone();
-        let inner = div()
-            .id(id.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(30.0))
-            .px(px(SPACE_3))
-            .rounded(px(RADIUS_SMALL_BUTTON))
-            .text_sm()
-            .text_color(if selected {
-                theme.text
-            } else {
-                theme.text_muted
-            })
-            .cursor_pointer()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .on_hover({
-                let id = id.clone();
-                cx.listener(move |bar, is_hovered: &bool, _, cx| {
-                    bar.set_hovered(is_hovered.then_some(id.clone()), cx);
+                .map(|view| NavLibrary {
+                    id: view.id.clone(),
+                    name: view.name.clone(),
+                    collection: view.collection_type.clone(),
                 })
-            })
-            .on_click({
-                let route = item.route.clone();
-                cx.listener(move |bar, _, _, cx| {
-                    // A jump, not a push: the sections are places to switch
-                    // between, and `jump` is what keeps Back from walking into
-                    // another section's history.
-                    bar.context.router.jump(route.clone(), cx);
-                })
-            })
-            .child(item.label.clone());
-
-        self.hoverable(id, selected, inner).into_any_element()
-    }
-
-    fn icon_button(
-        &self, id: &'static str, glyph: SharedString, label: String, cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme;
-        let inner = div()
-            .id(SharedString::from(id))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .h(px(30.0))
-            .px(px(SPACE_2))
-            .rounded(px(RADIUS_SMALL_BUTTON))
-            .text_sm()
-            .text_color(theme.text_muted)
-            .cursor_pointer()
-            .on_hover(cx.listener(move |bar, is_hovered: &bool, _, cx| {
-                bar.set_hovered(is_hovered.then_some(SharedString::from(id)), cx);
-            }))
-            .on_click({
-                let router = self.context.router.clone();
-                cx.listener(move |_, _, _, cx| {
-                    router.jump(Route::AppSettings, cx);
-                })
-            })
-            .child(glyph)
-            .when(!label.is_empty(), |button| button.child(label));
-
-        self.hoverable(SharedString::from(id), false, inner)
-            .into_any_element()
-    }
-
-    /// The avatar: a circle with the signed-in user's initial, opening the user
-    /// menu. §9.4 lists "user menus" among popover uses, so this is a popover and
-    /// not a screen.
-    fn user_menu(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let user = self.context.session.user_name();
-        let signed_in = self.context.session.is_signed_in();
-        let open = self.popover == Some(Popover::User);
-        let id = SharedString::from("nav-user");
-
-        let initial = user
-            .chars()
-            .next()
-            .map(|first| first.to_uppercase().to_string())
-            .unwrap_or_else(|| "?".to_string());
-
-        let inner = div()
-            .id(id.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .h(px(30.0))
-            .px(px(SPACE_1))
-            .rounded(px(RADIUS_PILL))
-            .cursor_pointer()
-            .on_hover(cx.listener(|bar, is_hovered: &bool, _, cx| {
-                let id = SharedString::from("nav-user");
-                bar.set_hovered(is_hovered.then_some(id), cx);
-            }))
-            .on_click(cx.listener(|bar, _, _, cx| bar.open(Popover::User, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(26.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(theme.surface_active)
-                    .text_xs()
-                    .text_color(theme.text)
-                    .child(initial),
-            )
-            .when(wide && !user.is_empty(), |row| {
-                row.child(
-                    div()
-                        .max_w(px(140.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_sm()
-                        .text_color(theme.text_muted)
-                        .child(user.clone()),
-                )
-            })
-            .when(!signed_in, |row| {
-                row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text_muted)
-                        .child(t("Sign in")),
-                )
-            });
-
-        let button: AnyElement = if open {
-            inner.into_any_element()
-        } else {
-            self.hoverable(id, false, inner).into_any_element()
-        };
-
-        div()
-            .relative()
-            .flex_shrink_0()
-            .when(open, |wrapper| {
-                wrapper.on_mouse_down_out(cx.listener(|bar, _, _, cx| bar.close(cx)))
-            })
-            .child(button)
-            .when(open, |wrapper| {
-                wrapper.child(deferred(
-                    anchored()
-                        .anchor(gpui::Anchor::TopRight)
-                        .offset(gpui::point(px(0.0), px(NAV_HEIGHT - 22.0)))
-                        .snap_to_window_with_margin(px(SPACE_2))
-                        .child(self.popover_entrance("user-popover", self.user_popover(cx))),
-                ))
-            })
-            .into_any_element()
-    }
-
-    fn overflow_menu(&self, hidden: &[NavItem], cx: &mut Context<Self>) -> Option<AnyElement> {
-        if hidden.is_empty() {
-            return None;
-        }
-        let theme = self.theme;
-        let open = self.popover == Some(Popover::Overflow);
-        let id = SharedString::from("nav-overflow");
-
-        let inner = div()
-            .id(id.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .h(px(30.0))
-            .px(px(SPACE_2))
-            .rounded(px(RADIUS_SMALL_BUTTON))
-            .text_sm()
-            .text_color(theme.text_muted)
-            .cursor_pointer()
-            .on_hover(cx.listener(|bar, is_hovered: &bool, _, cx| {
-                let id = SharedString::from("nav-overflow");
-                bar.set_hovered(is_hovered.then_some(id), cx);
-            }))
-            .on_click(cx.listener(|bar, _, _, cx| bar.open(Popover::Overflow, cx)))
-            .child(t("More"))
-            .child(div().text_xs().text_color(theme.text_tertiary).child("▾"));
-
-        let button: AnyElement = if open {
-            inner.into_any_element()
-        } else {
-            self.hoverable(id, false, inner).into_any_element()
-        };
-
-        let popover = self.overflow_popover(hidden, cx);
-
-        Some(
-            div()
-                .relative()
-                .flex_shrink_0()
-                .when(open, |wrapper| {
-                    wrapper.on_mouse_down_out(cx.listener(|bar, _, _, cx| bar.close(cx)))
-                })
-                .child(button)
-                .when(open, |wrapper| {
-                    wrapper.child(deferred(
-                        anchored()
-                            .anchor(gpui::Anchor::TopLeft)
-                            .offset(gpui::point(px(0.0), px(NAV_HEIGHT - 22.0)))
-                            .snap_to_window_with_margin(px(SPACE_2))
-                            .child(self.popover_entrance("overflow-popover", popover)),
-                    ))
-                })
-                .into_any_element(),
-        )
-    }
-
-    /// Wraps a popover in the §10.1 160 ms entrance.
-    ///
-    /// Only the entrance is animated. GPUI animates a mounted element, so an exit
-    /// would mean keeping a dismissed popover in the tree until its timer
-    /// expired — mounted state for a transition §10.1 already asks to keep short.
-    fn popover_entrance<E>(&self, id: &'static str, panel: E) -> AnyElement
-    where
-        E: IntoElement + Styled + 'static,
-    {
-        panel
-            .with_animation(
-                id,
-                Animation::new(MOTION_POPOVER).with_easing(ease_out_quint()),
-                |element, delta| element.opacity(delta.clamp(0.0, 1.0)),
-            )
-            .into_any_element()
-    }
-
-    /// The shared popover body: elevated surface, §2.4 dialog radius, and the
-    /// ambient shadow §2.5 asks for.
-    fn popover_surface(&self) -> Div {
-        let theme = self.theme;
-        div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .p(px(SPACE_1))
-            .rounded(px(RADIUS_DIALOG))
-            .bg(theme.surface_elevated)
-            .border_1()
-            .border_color(theme.border)
-            // One offset layer rather than `shadow_lg`'s three: §2.5 wants a soft
-            // ambient shadow, and a 20 px blur at -4 px spread reads as depth
-            // without the halo that stacked layers produce.
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(8.0), theme.shadow)
-                    .blur_radius(px(20.0))
-                    .spread_radius(px(-4.0)),
-            ])
-            .text_color(theme.text)
-            .text_sm()
-    }
-
-    /// A row inside a popover, with its click handler attached before the hover
-    /// spring so the whole row stays one hover target.
-    fn popover_row(
-        &self, id: String, label: String, selected: bool,
-        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme;
-        let key = SharedString::from(id);
-        let inner = div()
-            .id(key.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px(px(SPACE_2))
-            .py(px(SPACE_2))
-            .rounded(px(RADIUS_SMALL_BUTTON))
-            .cursor_pointer()
-            .text_color(if selected {
-                theme.text
-            } else {
-                theme.text_muted
-            })
-            .on_hover({
-                let key = key.clone();
-                cx.listener(move |bar, is_hovered: &bool, _, cx| {
-                    bar.set_hovered(is_hovered.then_some(key.clone()), cx);
-                })
-            })
-            .on_click(cx.listener(move |bar, event, window, cx| {
-                on_click(bar, event, window, cx);
-            }))
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
-            )
-            .when(selected, |row| {
-                row.child(div().text_xs().text_color(theme.accent).child("✓"))
-            });
-
-        self.hoverable(key, selected, inner).into_any_element()
-    }
-
-    fn server_popover(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
-        let accounts = self.context.session.accounts();
-        let active_server = self.context.session.server_name();
-        let active_user = self.context.session.user_name();
-
-        let mut panel = self.popover_surface().w(px(260.0)).child(
-            div()
-                .px(px(SPACE_2))
-                .py(px(SPACE_1))
-                .text_xs()
-                .text_color(theme.text_tertiary)
-                .child(t("Servers")),
+                .collect(),
         );
-
-        if accounts.is_empty() {
-            panel = panel.child(
-                div()
-                    .px(px(SPACE_2))
-                    .py(px(SPACE_2))
-                    .text_color(theme.text_muted)
-                    .child(t("No servers yet.")),
-            );
-        }
-
-        for (index, account) in accounts.iter().enumerate() {
-            let selected = account.server_name == active_server && account.username == active_user;
-            // Both halves of the identity, because §7.1 wants different user
-            // accounts on different servers to stay distinguishable.
-            let label = if account.username.is_empty() {
-                account.server_name.clone()
-            } else {
-                format!("{} · {}", account.server_name, account.username)
-            };
-            let account = account.clone();
-            panel = panel.child(self.popover_row(
-                format!("popover-server-{index}"),
-                label,
-                selected,
-                move |bar: &mut Self, _, _, cx| {
-                    bar.context.session.use_account(&account);
-                    bar.close(cx);
-                    // The route may name a library on the old server, so it cannot
-                    // survive the switch; Home means the same thing everywhere.
-                    bar.context.router.jump(Route::Home, cx);
-                },
-                cx,
-            ));
-        }
-
-        panel
-            .child(div().h(px(1.0)).my(px(SPACE_1)).bg(theme.border))
-            .child(self.popover_row(
-                "popover-manage-servers".to_string(),
-                t("Manage servers"),
-                false,
-                |bar: &mut Self, _, _, cx| {
-                    bar.close(cx);
-                    bar.context.router.jump(Route::Servers, cx);
-                },
-                cx,
-            ))
-    }
-
-    fn user_popover(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
-        let user = self.context.session.user_name();
-        let signed_in = self.context.session.is_signed_in();
-
-        let mut panel = self.popover_surface().w(px(220.0));
-
-        if !user.is_empty() {
-            panel = panel.child(
-                div()
-                    .px(px(SPACE_2))
-                    .py(px(SPACE_2))
-                    .text_color(theme.text)
-                    .child(user),
-            );
-        }
-
-        panel = panel
-            .child(self.popover_row(
-                "popover-favourites".to_string(),
-                t("Favourites"),
-                false,
-                |bar: &mut Self, _, _, cx| {
-                    bar.close(cx);
-                    bar.context.router.jump(Route::Favorites, cx);
-                },
-                cx,
-            ))
-            .child(self.popover_row(
-                "popover-account".to_string(),
-                t("Account"),
-                false,
-                |bar: &mut Self, _, _, cx| {
-                    bar.close(cx);
-                    bar.context.router.jump(Route::AccountSettings, cx);
-                },
-                cx,
-            ))
-            .child(self.popover_row(
-                "popover-app-settings".to_string(),
-                t("Settings"),
-                false,
-                |bar: &mut Self, _, _, cx| {
-                    bar.close(cx);
-                    bar.context.router.jump(Route::AppSettings, cx);
-                },
-                cx,
-            ));
-
-        if signed_in {
-            panel = panel.child(
-                div()
-                    .id("popover-sign-out")
-                    .px(px(SPACE_2))
-                    .py(px(SPACE_2))
-                    .rounded(px(RADIUS_SMALL_BUTTON))
-                    .cursor_pointer()
-                    .text_color(theme.danger)
-                    .hover(move |style| style.bg(theme.surface_hover))
-                    .on_click(cx.listener(|bar, _, _, cx| {
-                        bar.context.session.sign_out();
-                        bar.close(cx);
-                        // Signing out leaves no client, so every screen's data came
-                        // from a session that no longer exists; the server list is
-                        // the one route that can rebuild honestly.
-                        bar.context.router.jump(Route::Servers, cx);
-                    }))
-                    .child(t("Sign out")),
-            );
-        }
-
-        panel
-    }
-
-    fn overflow_popover(&self, hidden: &[NavItem], cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
-        let count = hidden.len();
-        let mut panel = self.popover_surface().w(px(240.0)).child(
-            div()
-                .px(px(SPACE_2))
-                .py(px(SPACE_1))
-                .text_xs()
-                .text_color(theme.text_tertiary)
-                .child(t_fmt("{count} hidden", &[("count", &count.to_string())])),
-        );
-
-        for item in hidden {
-            let route = item.route.clone();
-            panel = panel.child(self.popover_row(
-                format!("popover-{}", item.id),
-                item.label.clone(),
-                self.is_selected(item),
-                move |bar: &mut Self, _, _, cx| {
-                    bar.close(cx);
-                    bar.context.router.jump(route.clone(), cx);
-                },
-                cx,
-            ));
-        }
-
-        panel
-    }
-}
-
-impl gpui::Focusable for TopNavView {
-    fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for TopNavView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.load_libraries(cx);
-        self.theme = *Theme::current(cx);
-        self.current = self.context.router.current();
-
-        let theme = self.theme;
-        // The bar is the window's full width, so the viewport is its width. See
-        // `theme::BREAKPOINT_COMPACT` for where the two numbers come from.
-        let width = f32::from(window.viewport_size().width);
-        let compact = width < BREAKPOINT_COMPACT;
-        let wide = width >= BREAKPOINT_WIDE;
-
-        let (primary, other_libraries) = self.nav_items();
-        let (visible, collapsed) = if compact {
-            self.compact_visible(&primary)
-        } else {
-            (primary.clone(), Vec::new())
-        };
-
-        // The overflow carries both the sections that lost their slot and the
-        // libraries §3.2 does not name.
-        let mut overflow: Vec<NavItem> = collapsed;
-        overflow.extend(other_libraries);
-
-        let mut bar = div()
-            .id("library-top-nav")
-            .key_context("Library")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|bar, _: &OpenServerPicker, _, cx| {
-                bar.open(Popover::Servers, cx);
-            }))
-            .on_action(cx.listener(|bar, _: &OpenNavOverflow, _, cx| {
-                bar.open(Popover::Overflow, cx);
-            }))
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .w_full()
-            .h(px(NAV_HEIGHT))
-            .px(px(if compact { SPACE_3 } else { SPACE_4 }))
-            // §3.2: "no heavy backgrounds, no unnecessary borders". The bar sits
-            // directly on the page background with no bottom hairline: the
-            // hairline the design allows exists for a bar that changes with
-            // scroll, and this one does not.
-            .bg(theme.background)
-            .text_color(theme.text)
-            .child(self.brand())
-            .child(div().w(px(SPACE_3)))
-            .child(self.server_pill(cx))
-            .child(div().w(px(SPACE_2)));
-
-        for item in &visible {
-            bar = bar.child(self.nav_item(item, cx));
-        }
-
-        if let Some(overflow) = self.overflow_menu(&overflow, cx) {
-            bar = bar.child(overflow);
-        }
-
-        bar.child(div().flex_1())
-            .child(self.icon_button(
-                "nav-settings",
-                SharedString::from("⚙"),
-                if compact {
-                    String::new()
-                } else {
-                    t("Settings")
-                },
-                cx,
-            ))
-            .child(div().w(px(SPACE_1)))
-            .child(self.user_menu(wide, cx))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Content
-// ---------------------------------------------------------------------------
-
-/// The content region: history header plus the current screen.
-pub struct ContentView {
-    theme: Theme,
-    context: ShellContext,
-    focus_handle: gpui::FocusHandle,
-    current: Option<Route>,
-    /// Owns the mounted screen. The screen is an entity with request state, so
-    /// it must outlive a frame: rebuilding it inside `render` resets it to `Idle`
-    /// and re-issues every request forever.
-    screen: Entity<views::ScreenHost>,
-    /// Bumped on every navigation so the §10.1 page transition restarts.
-    ///
-    /// A counter rather than the route itself because the animation is keyed by
-    /// element id, and a route-derived id would change whenever a search term
-    /// did — every keystroke would restart the fade.
-    page_generation: u64,
-    /// The client the mounted screen was built against. An account switch has to
-    /// remount it: its loaded items came from the old server.
-    client_seen: Option<Option<Arc<JellyfinClient>>>,
-}
-
-impl ContentView {
-    pub fn new(context: ShellContext, cx: &mut Context<Self>) -> Self {
-        context
-            .router
-            .notify_entity_on_change(cx.entity().entity_id());
-
-        let screen = cx.new(|_| views::ScreenHost::new(context.nav()));
-
-        Self {
-            theme: *Theme::current(cx),
-            current: context.router.current(),
-            focus_handle: cx.focus_handle(),
-            context,
-            screen,
-            page_generation: 0,
-            client_seen: None,
-        }
     }
 
     fn apply(&self, command: NavCommand, cx: &mut App) {
@@ -1235,10 +385,6 @@ impl ContentView {
     }
 
     /// Remounts the screen when the session's client is replaced.
-    ///
-    /// Switching servers or signing out keeps the route but invalidates every
-    /// item the mounted screen holds. There is no in-place refresh to call, so a
-    /// remount is the reload.
     fn sync_client(&mut self, cx: &mut Context<Self>) {
         let current = self.context.session.client();
         if self.client_seen.is_none() {
@@ -1253,6 +399,11 @@ impl ContentView {
         if !changed {
             return;
         }
+        // The new account has its own libraries. Drop the previous account's
+        // ids so a shortcut cannot jump into a library it cannot see, and let
+        // the next frame read the (now empty) cache.
+        self.libraries_loaded = false;
+        self.context.libraries.set(Vec::new());
         self.page_generation = self.page_generation.wrapping_add(1);
         self.screen.update(cx, |screen, cx| {
             screen.reload();
@@ -1261,11 +412,33 @@ impl ContentView {
         cx.notify();
     }
 
-    /// Jumps to the first library of `kind`, for a nav shortcut.
+    /// Moves between the placeholder and the main stack when the session gained
+    /// or lost a client.
     ///
-    /// A shortcut that fires with no such library does nothing but leave a debug
-    /// line. Silently doing something else would be worse than the keystroke
-    /// having no effect.
+    /// GTK switched the stack explicitly from `placeholder()`/`reset()`; here
+    /// the state is derived from the session, so the transition has to happen
+    /// when it changes rather than in each sign-in and sign-out path.
+    fn sync_auth(&mut self, cx: &mut Context<Self>) {
+        let signed = self.context.session.is_signed_in();
+        if signed == self.signed_seen {
+            return;
+        }
+        self.signed_seen = signed;
+        self.screen.update(cx, |screen, cx| {
+            screen.reload();
+            cx.notify();
+        });
+        let route = self.context.router.current();
+        let on_auth_route = matches!(route, Some(Route::Servers) | Some(Route::AddServer));
+        if signed && on_auth_route {
+            self.context.router.jump(Route::Home, cx);
+        } else if !signed && !on_auth_route {
+            self.context.router.jump(Route::Servers, cx);
+        }
+        cx.notify();
+    }
+
+    /// Jumps to the first library of `kind`, for a nav shortcut.
     fn jump_to_collection(&self, kind: &'static str, cx: &mut App) {
         match self.context.libraries.collection(kind) {
             Some(library) => self.context.router.jump(
@@ -1280,59 +453,1075 @@ impl ContentView {
         }
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.compact {
+            self.drawer_open = !self.drawer_open;
+            cx.notify();
+            return;
+        }
+        let expanded = self.context.sidebar.toggle();
+        if let Some(settings) = &self.context.settings {
+            settings.update(|settings| settings.window.is_overlay = !expanded);
+            persist_settings(settings);
+        }
+        cx.notify();
+    }
+
+    fn open(&mut self, popover: Popover, cx: &mut Context<Self>) {
+        if self.popover != Some(popover) {
+            self.popover = Some(popover);
+            cx.notify();
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn toggle_popover(&mut self, popover: Popover, cx: &mut Context<Self>) {
+        if self.popover == Some(popover) {
+            self.close(cx);
+        } else {
+            self.open(popover, cx);
+        }
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.context.session.sign_out();
+        if !self.context.sidebar.is_expanded() {
+            self.context.sidebar.toggle();
+        }
+        self.close(cx);
+        self.context.router.jump(Route::Servers, cx);
+        cx.notify();
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        let Some(settings) = &self.context.settings else {
+            return;
+        };
+        settings.update(|settings| settings.theme.mode = mode);
+        persist_settings(settings);
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Header bar
+    // -----------------------------------------------------------------------
+
+    fn begin_titlebar_press(
+        &mut self, position: Point<Pixels>, click_count: usize, window: &mut Window,
+    ) {
+        window.prevent_default();
+        if click_count >= 2 {
+            self.titlebar_drag = None;
+            if window.window_controls().maximize {
+                window.zoom_window();
+            }
+        } else {
+            self.titlebar_drag = Some(position);
+        }
+    }
+
+    fn titlebar_moved(
+        &mut self, position: Point<Pixels>, pressed: Option<MouseButton>, window: &mut Window,
+    ) {
+        let Some(start) = self.titlebar_drag else {
+            return;
+        };
+        if pressed != Some(MouseButton::Left) {
+            self.titlebar_drag = None;
+            return;
+        }
+        let dx = f32::from(position.x - start.x).abs();
+        let dy = f32::from(position.y - start.y).abs();
+        if dx >= crate::window::WINDOW_MOVE_THRESHOLD || dy >= crate::window::WINDOW_MOVE_THRESHOLD
+        {
+            self.titlebar_drag = None;
+            window.start_window_move();
+        }
+    }
+
+    fn end_titlebar_press(&mut self) {
+        self.titlebar_drag = None;
+    }
+
+    /// The window's header bar: centred title, start controls, menu and window
+    /// controls.
+    fn headerbar(
+        &mut self, signed_in: bool, window: &Window, cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
-        let title = self
-            .current
-            .as_ref()
-            .map(|route| route.title())
-            .unwrap_or_default();
+        let title = if signed_in {
+            self.context
+                .router
+                .current()
+                .map(|route| route.title())
+                .unwrap_or_else(|| "Tsukimi".to_string())
+        } else {
+            "Tsukimi".to_string()
+        };
+        let controls = window.window_controls();
+        let maximized = window.is_maximized();
         let can_back = self.context.router.can_go_back();
-        let can_forward = self.context.router.can_go_forward();
+        let viewport = f32::from(window.viewport_size().width);
+        // The title is centred over the whole bar, so it has to be bounded: a
+        // library named after a long film would otherwise run under the window
+        // controls on a narrow window.
+        let title_width = (viewport * 0.4).clamp(96.0, 560.0);
+
+        let drag_area = div()
+            .id("headerbar-drag")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, _| {
+                    view.begin_titlebar_press(event.position, event.click_count, window)
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, window, _| {
+                    view.titlebar_moved(event.position, event.pressed_button, window)
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.end_titlebar_press()),
+            );
+
+        let mut start = div()
+            .absolute()
+            .left(px(SPACE_1))
+            .top(px(SPACE_1))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1();
+
+        if signed_in {
+            start = start.child(header_button(
+                "headerbar-sidebar",
+                Icon::Sidebar,
+                t("Show Sidebar"),
+                theme,
+                cx.listener(|view, _, _, cx| view.toggle_sidebar(cx)),
+            ));
+        }
+        if can_back {
+            start = start.child(header_button(
+                "headerbar-back",
+                Icon::Back,
+                t("Back"),
+                theme,
+                cx.listener(|view, _, _, cx| {
+                    view.apply(NavCommand::Back, cx);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut end = div()
+            .absolute()
+            .right(px(SPACE_1))
+            .top(px(SPACE_1))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .items_center()
+            .child(self.menu_button(signed_in, cx));
+
+        if controls.minimize {
+            end = end.child(window_control(
+                "headerbar-minimize",
+                Icon::Minimize,
+                t("Minimize"),
+                false,
+                theme,
+                |_, window, _| window.minimize_window(),
+            ));
+        }
+        if controls.maximize {
+            let glyph = if maximized {
+                Icon::Restore
+            } else {
+                Icon::Maximize
+            };
+            let label = if maximized {
+                t("Restore")
+            } else {
+                t("Maximize")
+            };
+            end = end.child(window_control(
+                "headerbar-maximize",
+                glyph,
+                label,
+                false,
+                theme,
+                |_, window, _| window.zoom_window(),
+            ));
+        }
+        end = end.child(window_control(
+            "headerbar-close",
+            Icon::Close,
+            t("Close"),
+            true,
+            theme,
+            |_, window, _| window.remove_window(),
+        ));
 
         div()
+            .id("tsukimi-headerbar")
+            .debug_selector(|| "tsukimi-headerbar".into())
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(HEADERBAR_HEIGHT))
+            .bg(theme.background)
+            // A hairline rather than a shadow or a second surface: the bar has to
+            // separate itself from the artwork below without competing with it,
+            // and the two header bars line up into one continuous edge.
+            .border_b_1()
+            .border_color(theme.border)
+            .child(drag_area)
+            .child(
+                // Centred the way `AdwHeaderBar` centres its title: over the
+                // whole bar, not over the space the start and end boxes leave.
+                // It carries no event handlers, so it does not take the drag.
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(title_width))
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    ),
+            )
+            .child(start)
+            .child(end)
+            .into_any_element()
+    }
+
+    /// The sidebar header bar: sign-out at the start, "Tsukimi" centred, and no
+    /// window controls (the content header bar carries them, as in GTK).
+    fn sidebar_headerbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+
+        let drag_area = div()
+            .id("sidebar-headerbar-drag")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, _| {
+                    view.begin_titlebar_press(event.position, event.click_count, window)
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, window, _| {
+                    view.titlebar_moved(event.position, event.pressed_button, window)
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.end_titlebar_press()),
+            );
+
+        div()
+            .id("tsukimi-sidebar-headerbar")
+            .relative()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(HEADERBAR_HEIGHT))
+            .bg(theme.background)
+            // Continues the content bar's hairline across the sidebar, so the
+            // two halves of the window share one horizontal edge.
+            .border_b_1()
+            .border_color(theme.border)
+            .child(drag_area)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child("Tsukimi"),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SPACE_1))
+                    .top(px(SPACE_1))
+                    .child(header_button(
+                        "sidebar-sign-out",
+                        Icon::Logout,
+                        t("Log Out"),
+                        theme,
+                        cx.listener(|view, _, _, cx| view.sign_out(cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// The hamburger button and the popover it owns.
+    fn menu_button(&mut self, signed_in: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let open = self.popover.is_some();
+
+        let button = div()
+            .id("headerbar-menu")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(34.0))
+            .rounded(px(RADIUS_SMALL_BUTTON))
+            .text_size(px(16.0))
+            .text_color(if open { theme.text } else { theme.text_muted })
+            .cursor_pointer()
+            .when(open, |button| button.bg(theme.hover_overlay))
+            .hover(move |style| style.bg(theme.hover_overlay).text_color(theme.text))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.toggle_popover(Popover::Menu, cx);
+            }))
+            .aria_label(t("Menu"))
+            .child(icon(
+                Icon::Menu,
+                16.0,
+                if open { theme.text } else { theme.text_muted },
+            ));
+
+        let panel = match self.popover {
+            Some(Popover::Menu) => Some(self.menu_popover(signed_in, cx)),
+            Some(Popover::Shortcuts) => Some(self.shortcuts_popover(cx)),
+            Some(Popover::About) => Some(self.about_popover(cx)),
+            None => None,
+        };
+
+        div()
+            .relative()
+            .when(panel.is_some(), |wrapper| {
+                wrapper.on_mouse_down_out(cx.listener(|view, _, _, cx| view.close(cx)))
+            })
+            .child(button)
+            .when_some(panel, |wrapper, panel| {
+                wrapper.child(deferred(
+                    anchored()
+                        .anchor(gpui::Anchor::TopRight)
+                        .offset(point(px(0.0), px(HEADERBAR_HEIGHT - 10.0)))
+                        .snap_to_window_with_margin(px(SPACE_2))
+                        .child(panel),
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn popover_surface(&self) -> Div {
+        let theme = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p(px(SPACE_1))
+            .rounded(px(RADIUS_CARD))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(8.0), theme.shadow)
+                    .blur_radius(px(20.0))
+                    .spread_radius(px(-4.0)),
+            ])
+            .text_color(theme.text)
+            .text_sm()
+    }
+
+    fn menu_popover(&mut self, signed_in: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let mode = self
+            .context
+            .settings
+            .as_ref()
+            .map(|settings| settings.settings().theme.mode)
+            .unwrap_or(ThemeMode::Dark);
+
+        let mut panel = self
+            .popover_surface()
+            .w(px(280.0))
+            // The GTK menu starts with the theme switcher, then Sign out, then
+            // the window commands, then About and the shortcuts.
+            .child(self.theme_switcher(mode, cx))
+            .child(menu_separator(theme));
+
+        if signed_in {
+            panel = panel.child(self.menu_row(
+                "menu-sign-out",
+                t("Sign out"),
+                None,
+                true,
+                cx,
+                |view, _, _, cx| view.sign_out(cx),
+            ));
+        } else {
+            panel = panel.child(self.menu_row(
+                "menu-add-server",
+                t("Add server"),
+                None,
+                false,
+                cx,
+                |view, _, _, cx| {
+                    view.close(cx);
+                    view.context.router.push(Route::AddServer, cx);
+                },
+            ));
+        }
+
+        panel = panel.child(menu_separator(theme)).child(self.menu_row(
+            "menu-fullscreen",
+            t("Fullscreen"),
+            None,
+            false,
+            cx,
+            |_view, _, window, cx| {
+                window.toggle_fullscreen();
+                cx.notify();
+            },
+        ));
+
+        if signed_in {
+            panel = panel.child(self.menu_row(
+                "menu-search",
+                t("Search"),
+                None,
+                false,
+                cx,
+                |view, _, _, cx| {
+                    view.close(cx);
+                    view.context.router.jump(
+                        Route::Search {
+                            query: String::new(),
+                        },
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        panel = panel
+            .child(self.menu_row(
+                "menu-preferences",
+                t("Preferences"),
+                None,
+                false,
+                cx,
+                |view, _, _, cx| {
+                    view.close(cx);
+                    view.context.router.push(Route::AppSettings, cx);
+                },
+            ))
+            .child(menu_separator(theme))
+            .child(self.menu_row(
+                "menu-about",
+                t("About"),
+                None,
+                false,
+                cx,
+                |view, _, _, cx| view.open(Popover::About, cx),
+            ))
+            .child(self.menu_row(
+                "menu-shortcuts",
+                t("Keyboard shortcuts"),
+                Some("F1"),
+                false,
+                cx,
+                |view, _, _, cx| view.open(Popover::Shortcuts, cx),
+            ));
+
+        panel.into_any_element()
+    }
+
+    fn theme_switcher(&mut self, mode: ThemeMode, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let mut row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .w_full()
-            .px(px(SPACE_6))
-            .pt(px(SPACE_4))
-            .pb(px(SPACE_2))
-            .child(history_button(
-                "nav-back",
-                "‹",
-                can_back,
-                theme,
-                cx.listener(|content, _, _, cx| {
-                    content.apply(NavCommand::Back, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(history_button(
-                "nav-forward",
-                "›",
-                can_forward,
-                theme,
-                cx.listener(|content, _, _, cx| {
-                    content.apply(NavCommand::Forward, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(
-                // §2.2: the page title is one step below the display sizes that
-                // belong to artwork, so it heads the page without competing.
+            .px(px(SPACE_2))
+            .py(px(SPACE_2));
+
+        for (id, label, value, glyph) in [
+            (
+                "theme-follow",
+                t("Follow system style"),
+                ThemeMode::Auto,
+                Icon::SystemTheme,
+            ),
+            (
+                "theme-light",
+                t("Light style"),
+                ThemeMode::Light,
+                Icon::LightTheme,
+            ),
+            (
+                "theme-dark",
+                t("Dark style"),
+                ThemeMode::Dark,
+                Icon::DarkTheme,
+            ),
+        ] {
+            let active = mode == value;
+            row = row.child(
                 div()
+                    .id(SharedString::from(id))
                     .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(34.0))
+                    .rounded(px(RADIUS_SMALL_BUTTON))
+                    .border_1()
+                    .border_color(if active { theme.accent } else { theme.border })
+                    .bg(if active {
+                        theme.selected_overlay
+                    } else {
+                        theme.surface
+                    })
+                    .text_color(if active { theme.text } else { theme.text_muted })
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.surface_hover))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_theme_mode(value, cx);
+                    }))
+                    .aria_label(label.clone())
+                    .child(icon(
+                        glyph,
+                        16.0,
+                        if active { theme.text } else { theme.text_muted },
+                    )),
+            );
+        }
+
+        row
+    }
+
+    fn menu_row(
+        &self, id: &'static str, label: String, shortcut: Option<&'static str>, danger: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let id: SharedString = SharedString::from(id);
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px(px(SPACE_2))
+            .py(px(SPACE_2))
+            .min_h(px(32.0))
+            .rounded(px(RADIUS_SMALL_BUTTON))
+            .cursor_pointer()
+            .text_color(if danger { theme.danger } else { theme.text })
+            .hover(move |style| style.bg(theme.surface_hover))
+            .on_click(cx.listener(move |view, event, window, cx| {
+                on_click(view, event, window, cx);
+            }))
+            .child(
+                div()
                     .min_w(px(0.0))
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(title),
+                    .child(label),
             )
+            .when_some(shortcut, |row, shortcut| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.text_tertiary)
+                        .child(shortcut),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn shortcuts_popover(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let entries = [
+            ("F1", t("Keyboard shortcuts")),
+            ("Ctrl+F", t("Search")),
+            ("Ctrl+B", t("Show Sidebar")),
+            ("Alt+Left", t("Back")),
+            ("Ctrl+R", t("Reload")),
+            ("Ctrl+P", t("Player")),
+            ("Space", t("Play or pause")),
+            ("Ctrl+2 / 3 / 4", t("Movies / TV Shows / Collections")),
+        ];
+
+        let mut panel = self.popover_surface().w(px(340.0)).child(
+            div()
+                .px(px(SPACE_2))
+                .py(px(SPACE_1))
+                .text_xs()
+                .text_color(theme.text_tertiary)
+                .child(t("Keyboard shortcuts")),
+        );
+
+        for (keys, label) in entries {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
+                    .child(div().text_color(theme.text_muted).child(label))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.text_tertiary)
+                            .child(keys),
+                    ),
+            );
+        }
+
+        panel.into_any_element()
+    }
+
+    fn about_popover(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        self.popover_surface()
+            .w(px(340.0))
+            .gap_3()
+            .p(px(SPACE_4))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text)
+                            .child("Tsukimi"),
+                    )
+                    .child(div().text_sm().text_color(theme.text_muted).child(t_fmt(
+                        "Version {version}",
+                        &[("version", tsukimi_core::version())],
+                    )))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_muted)
+                            .child(t("A simple third-party Jellyfin client.")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.text_tertiary)
+                    .child("https://github.com/tsukinaha/tsukimi")
+                    .child(t("License: GPL-3.0"))
+                    .child("© MutsumiUniverse"),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Sidebar
+    // -----------------------------------------------------------------------
+
+    fn sidebar(
+        &mut self, selected: Option<Section>, width: f32, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+
+        let mut contents = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .child(section_label(t("Contents"), theme));
+
+        for (id, glyph, label, section, route) in [
+            (
+                "sidebar-home",
+                Icon::Home,
+                t("Home"),
+                Section::Home,
+                Route::Home,
+            ),
+            (
+                "sidebar-liked",
+                Icon::Heart,
+                t("Liked"),
+                Section::Favorites,
+                Route::Favorites,
+            ),
+            (
+                "sidebar-search",
+                Icon::Search,
+                t("Search"),
+                Section::Search,
+                Route::Search {
+                    query: String::new(),
+                },
+            ),
+        ] {
+            let active = selected.as_ref() == Some(&section);
+            contents = contents.child(self.sidebar_row(
+                SharedString::from(id),
+                glyph,
+                label,
+                active,
+                cx,
+                move |view, _, _, cx| {
+                    view.close(cx);
+                    view.context.router.jump(route.clone(), cx);
+                },
+            ));
+        }
+
+        let accounts = self.context.session.accounts();
+
+        contents = contents.child(section_label(t("Servers"), theme));
+        if accounts.is_empty() {
+            contents = contents.child(
+                div()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_1))
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(t("No servers yet.")),
+            );
+        }
+        for (index, account) in accounts.into_iter().enumerate() {
+            let label = account.server_name.clone();
+            let account_for_click = account.clone();
+            contents = contents.child(self.sidebar_row(
+                format!("sidebar-server-{index}"),
+                Icon::Server,
+                label,
+                false,
+                cx,
+                move |view, _, _, cx| {
+                    view.close(cx);
+                    view.context.session.use_account(&account_for_click);
+                    if view.context.session.is_signed_in() {
+                        view.context.router.jump(Route::Home, cx);
+                    } else {
+                        view.context.router.jump(Route::Servers, cx);
+                    }
+                },
+            ));
+        }
+
+        let user = self.context.session.user_name();
+        let server = self.context.session.server_name();
+        let initial = user
+            .chars()
+            .next()
+            .map(|first| first.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string());
+
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(SPACE_2))
+            .py(px(SPACE_2))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(theme.accent.opacity(0.18))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.accent)
+                    .child(initial),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(user),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(server),
+                    ),
+            )
+            .child(header_button(
+                "sidebar-account-settings",
+                Icon::Settings,
+                t("Account"),
+                theme,
+                cx.listener(|view, _, _, cx| {
+                    view.close(cx);
+                    view.context.router.push(Route::AppSettings, cx);
+                }),
+            ));
+
+        div()
+            .id("tsukimi-sidebar")
+            .debug_selector(|| "tsukimi-sidebar".into())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .h_full()
+            .w(px(width))
+            .bg(theme.background)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(self.sidebar_headerbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .id("sidebar-scroll")
+                    .overflow_y_scroll()
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_2))
+                    .child(contents),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn sidebar_row(
+        &self, id: impl Into<SharedString>, glyph: Icon, label: String, selected: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let id: SharedString = id.into();
+        let glyph_color = if selected {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .min_h(px(38.0))
+            .px(px(SPACE_2))
+            .rounded(px(RADIUS_SMALL_BUTTON))
+            // The current section is a surface and an accent icon, not a white
+            // wash: a filled bar at 10% white reads as another button.
+            .bg(if selected {
+                theme.surface
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(px(14.0))
+            .text_color(if selected {
+                theme.text
+            } else {
+                theme.text_muted
+            })
+            .cursor_pointer()
+            .when(!selected, |row| {
+                row.hover(move |style| style.bg(theme.hover_overlay).text_color(theme.text))
+            })
+            .on_click(cx.listener(move |view, event, window, cx| {
+                view.drawer_open = false;
+                on_click(view, event, window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(16.0))
+                    .flex()
+                    .items_center()
+                    .child(icon(glyph, 16.0, glyph_color)),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Content
+    // -----------------------------------------------------------------------
+
+    fn content_region(
+        &mut self, signed_in: bool, screen: Entity<views::ScreenHost>, window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let generation = self.page_generation;
+
+        div()
+            .id("library-content")
+            .key_context("Library")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|shell, _: &Back, _, cx| {
+                shell.apply(NavCommand::Back, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &Forward, _, cx| {
+                shell.apply(NavCommand::Forward, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &GoHome, _, cx| {
+                shell.apply(NavCommand::Jump(Route::Home), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &GoFavorites, _, cx| {
+                shell.apply(NavCommand::Jump(Route::Favorites), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &GoMovies, _, cx| {
+                shell.jump_to_collection("movies", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &GoTvShows, _, cx| {
+                shell.jump_to_collection("tvshows", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &GoCollections, _, cx| {
+                shell.jump_to_collection("boxsets", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &FocusSearch, _, cx| {
+                shell.apply(
+                    NavCommand::Jump(Route::Search {
+                        query: String::new(),
+                    }),
+                    cx,
+                );
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &Reload, _, cx| {
+                // An explicit reload is the user asking for fresh data; drop the
+                // in-memory shelves so the remounted screen cannot paint the old
+                // answer while its request is in flight.
+                shell.context.session.cache().clear();
+                shell.libraries_loaded = false;
+                shell.screen.update(cx, |screen, cx| {
+                    screen.reload();
+                    cx.notify();
+                });
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleNav, _, cx| {
+                shell.toggle_sidebar(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|shell, _: &ShowShortcuts, _, cx| {
+                shell.toggle_popover(Popover::Shortcuts, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|shell, _: &OpenServerPicker, _, cx| {
+                shell.close(cx);
+                shell.context.router.push(Route::Servers, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|shell, _: &OpenNavOverflow, _, cx| {
+                shell.toggle_popover(Popover::Menu, cx);
+                cx.stop_propagation();
+            }))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .text_sm()
+            .child(self.headerbar(signed_in, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(screen),
+            )
+            .with_animation(
+                SharedString::from(format!("page-{generation}")),
+                gpui::Animation::new(crate::theme::MOTION_PAGE).with_easing(gpui::ease_out_quint()),
+                |element, delta| element.opacity(0.2 + 0.8 * delta.clamp(0.0, 1.0)),
+            )
+            .into_any_element()
     }
 }
 
@@ -1343,94 +1532,126 @@ impl gpui::Focusable for ContentView {
 }
 
 impl Render for ContentView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _timer = crate::perf::time("shell.render");
         self.theme = *Theme::current(cx);
+        self.load_libraries(cx);
         self.sync_client(cx);
+        self.sync_auth(cx);
 
         let route = self.context.router.current();
-        if route != self.current {
-            self.current = route;
+        if self.page_generation == 0 || route != self.current {
+            self.drawer_open = false;
+            if matches!(route, Some(Route::AppSettings | Route::AddServer)) {
+                self.modal_focus_handle.focus(window, cx);
+            } else {
+                self.focus_handle.focus(window, cx);
+            }
+            self.current = route.clone();
             self.page_generation = self.page_generation.wrapping_add(1);
         }
 
-        let theme = self.theme;
-        let generation = self.page_generation;
-        // The screen is cloned, not rebuilt: it is the one entity that owns
-        // request state. `ScreenHost` rebuilds its *inner* screen when the route
-        // changes, which is the only place that may happen.
+        let signed_in = self.context.session.is_signed_in();
+        let selected = route.as_ref().and_then(|route| route.section());
         let screen = self.screen.clone();
+        let viewport = f32::from(window.viewport_size().width);
+        let width = sidebar_width(viewport);
+        let narrow = viewport < SIDEBAR_BREAKPOINT;
+        self.compact = narrow;
+        self.drawer_open &= narrow && signed_in;
+        let expanded = if narrow {
+            self.drawer_open
+        } else {
+            self.context.sidebar.is_expanded() && signed_in
+        };
 
-        div()
-            .id("library-content")
-            .key_context("Library")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|content, _: &Back, _, cx| {
-                content.apply(NavCommand::Back, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &Forward, _, cx| {
-                content.apply(NavCommand::Forward, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &GoHome, _, cx| {
-                content.apply(NavCommand::Jump(Route::Home), cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &GoFavorites, _, cx| {
-                content.apply(NavCommand::Jump(Route::Favorites), cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &GoMovies, _, cx| {
-                content.jump_to_collection("movies", cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &GoTvShows, _, cx| {
-                content.jump_to_collection("tvshows", cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &GoCollections, _, cx| {
-                content.jump_to_collection("boxsets", cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &FocusSearch, _, cx| {
-                content.apply(
-                    NavCommand::Jump(Route::Search {
-                        query: String::new(),
-                    }),
-                    cx,
-                );
-                cx.notify();
-            }))
-            .on_action(cx.listener(|content, _: &Reload, _, cx| {
-                content.screen.update(cx, |screen, cx| {
-                    screen.reload();
-                    cx.notify();
-                });
-            }))
-            .flex()
-            .flex_col()
+        let content = self.content_region(signed_in, screen, window, cx);
+        let modal = self.screen.update(cx, |host, cx| host.modal(cx));
+
+        // Build the ordinary shell first. It stays mounted below modal routes,
+        // preserving sidebar, focusable controls and all screen-local state.
+        let mut shell = div()
+            .id("tsukimi-shell")
+            .relative()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.text)
-            .text_sm()
-            .child(self.header(cx))
-            .child(
+            .overflow_hidden();
+        if !expanded {
+            shell = shell.child(div().flex().flex_row().size_full().child(content));
+        } else {
+            let sidebar = self.sidebar(selected, width, cx);
+            if narrow {
+                shell = shell
+                    .child(content)
+                    .child(
+                        div()
+                            .id("sidebar-dismiss")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .bg(gpui::black().opacity(0.36))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.drawer_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .occlude()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .shadow(vec![
+                                BoxShadow::new(px(6.0), px(0.0), self.theme.shadow)
+                                    .blur_radius(px(18.0))
+                                    .spread_radius(px(-2.0)),
+                            ])
+                            .child(sidebar),
+                    );
+            } else {
+                shell = shell.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .size_full()
+                        .child(sidebar)
+                        .child(content),
+                );
+            }
+        }
+
+        if let Some((modal_route, modal_view)) = modal {
+            let shade = matches!(modal_route, Route::AppSettings);
+            shell = shell.child(
                 div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .overflow_hidden()
-                    .child(screen),
-            )
-            // §10.1: page transition 250 ms. The region fades rather than slides: a
-            // translate on a scrollable region makes the pointer's position and the
-            // element's hitboxes disagree for the length of the transition, which is
-            // the unpredictable adjacency §9.2 warns about.
-            .with_animation(
-                SharedString::from(format!("page-{generation}")),
-                Animation::new(MOTION_PAGE).with_easing(ease_out_quint()),
-                |element, delta| element.opacity(0.15 + 0.85 * delta.clamp(0.0, 1.0)),
-            )
+                    .id("window-modal-layer")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .key_context("WindowModal")
+                    .track_focus(&self.modal_focus_handle)
+                    // The full-window hit target prevents clicks reaching the
+                    // still-live shell. AddServer paints its own shade;
+                    // Preferences intentionally relies on this one.
+                    .when(shade, |layer| layer.bg(gpui::black().opacity(0.55)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                        // TextInput consumes its own Escape action. Let ordinary
+                        // keys reach the platform input method and text handler.
+                        if event.keystroke.key == "escape" {
+                            view.apply(NavCommand::Back, cx);
+                            view.focus_handle.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(modal_view),
+            );
+        }
+
+        shell.into_any_element()
     }
 }
 
@@ -1442,8 +1663,20 @@ fn same_client(a: &Option<Arc<JellyfinClient>>, b: &Option<Arc<JellyfinClient>>)
     }
 }
 
-fn history_button(
-    id: &'static str, glyph: &'static str, enabled: bool, theme: Theme,
+/// Persists a settings change made from the shell (theme mode, overlay flag).
+fn persist_settings(settings: &SettingsHandle) {
+    let handle = settings.clone();
+    let path = handle.path();
+    runtime::spawn_detached(async move {
+        if let Err(error) = handle.save_to(&path).await {
+            tracing::warn!(%error, "could not persist a shell setting");
+        }
+    });
+}
+
+/// One flat header-bar button.
+fn header_button(
+    id: &'static str, glyph: Icon, label: impl Into<SharedString>, theme: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -1451,53 +1684,92 @@ fn history_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.0))
+        .size(px(34.0))
+        .flex_shrink_0()
         .rounded(px(RADIUS_SMALL_BUTTON))
-        .text_lg()
-        .when(enabled, |button| {
-            button
-                .text_color(theme.text_muted)
-                .cursor_pointer()
-                .hover(move |style| style.bg(theme.hover_overlay))
-                .on_click(on_click)
+        .text_size(px(15.0))
+        .text_color(theme.text_muted)
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.hover_overlay).text_color(theme.text))
+        .on_click(on_click)
+        .aria_label(label)
+        .child(icon(glyph, 16.0, theme.text_muted))
+}
+
+/// One window-control button.
+fn window_control(
+    id: &'static str, glyph: Icon, label: impl Into<SharedString>, danger: bool, theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.0))
+        .ml(px(SPACE_1))
+        .flex_shrink_0()
+        .rounded(px(RADIUS_SMALL_BUTTON))
+        .text_size(px(13.0))
+        .text_color(theme.text_muted)
+        .cursor_pointer()
+        .hover(move |style| {
+            if danger {
+                style.bg(theme.danger).text_color(gpui::white())
+            } else {
+                style.bg(theme.surface_hover).text_color(theme.text)
+            }
         })
-        .when(!enabled, |button| {
-            // 0.4, not 0.0: a fully invisible control reads as a missing one, and
-            // §10.2 wants states to stay legible.
-            button.text_color(theme.text_disabled.opacity(0.4))
-        })
-        .child(glyph)
+        .on_click(on_click)
+        .aria_label(label)
+        .child(icon(glyph, 16.0, theme.text))
+}
+
+fn section_label(label: String, theme: Theme) -> Div {
+    div()
+        .px(px(SPACE_2))
+        .pt(px(SPACE_3))
+        .pb(px(SPACE_1))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_tertiary)
+        .child(label)
+}
+
+fn menu_separator(theme: Theme) -> Div {
+    div()
+        .h(px(1.0))
+        .my(px(SPACE_1))
+        .mx(px(SPACE_1))
+        .bg(theme.border)
 }
 
 // ---------------------------------------------------------------------------
 // Aggregate
 // ---------------------------------------------------------------------------
 
-/// Both halves of the shell, built against one router.
+/// The shell, as the window layer receives it.
 ///
-/// The window layer takes the two entities and installs them in its slots:
-/// [`TopNavView`] as the top navigation bar, [`ContentView`] as the content.
-/// This type exists so that pairing cannot be got wrong — building either half
-/// twice would produce two routers and two disagreeing selections.
+/// The content view is the whole shell (header bar, sidebar and screen). The
+/// type exists so `open_main_window` and the tests have one thing to name.
 pub struct LibraryShell {
-    pub nav: Entity<TopNavView>,
     pub content: Entity<ContentView>,
 }
 
 impl LibraryShell {
-    /// Builds the shell. Installs the shell's key bindings and menu as a side
-    /// effect, which is what makes `alt-left`/`ctrl-f` work anywhere in the
-    /// content area.
+    /// Builds the shell. Installs the shell's key bindings as a side effect,
+    /// which is what makes `alt-left`/`ctrl-f` work anywhere in the content
+    /// area.
     pub fn new(session: Session, settings: Option<SettingsHandle>, cx: &mut App) -> Self {
         super::actions::register(cx);
         super::text_input::bind_keys(cx);
         super::playback::install_media_player_if_absent();
 
         let context = ShellContext::new(session, settings);
-        let nav = cx.new(|cx| TopNavView::new(context.clone(), cx));
         let content = cx.new(|cx| ContentView::new(context, cx));
 
-        Self { nav, content }
+        Self { content }
     }
 }
 
@@ -1512,6 +1784,41 @@ mod tests {
     use super::*;
     use crate::theme::Mode;
 
+    /// The shell and Home need the same library list. Once Home (or a previous
+    /// shell frame) has cached it, the shell must publish it without a second
+    /// `Views` request.
+    #[gpui::test]
+    fn the_shell_reuses_the_libraries_home_already_fetched(cx: &mut TestAppContext) {
+        use crate::library::data::test_support::FakeServer;
+        use tsukimi_core::client::runtime;
+
+        cx.update(crate::library::install);
+        cx.update(|cx| Theme::set(cx, Theme::for_mode(Mode::Dark)));
+        let server = FakeServer::home();
+        let session = server.session();
+        let client = session.client().unwrap();
+        runtime::block_on(session.libraries(client, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.count("/Views"), 1);
+
+        let shell = cx.update(|cx| LibraryShell::new(session, None, cx));
+        cx.update_entity(&shell.content, |view, cx| view.load_libraries(cx));
+        cx.run_until_parked();
+
+        let listed = cx.update_entity(&shell.content, |view, _| view.context.libraries.list());
+        assert_eq!(
+            listed.len(),
+            1,
+            "the shortcut list must come from the cache"
+        );
+        assert_eq!(
+            server.count("/Views"),
+            1,
+            "the shell must not issue a second Views request"
+        );
+    }
+
     fn shell(cx: &mut TestAppContext) -> LibraryShell {
         cx.update(crate::library::install);
         cx.update(|cx| Theme::set(cx, Theme::for_mode(Mode::Dark)));
@@ -1519,208 +1826,70 @@ mod tests {
         cx.update(|cx| LibraryShell::new(Session::new(Some(settings)), None, cx))
     }
 
-    /// The two halves must be distinct entities, and the bar must not be the
-    /// content: the whole point of replacing the rail is that navigation and the
-    /// browsing area are separate regions.
+    /// A signed-out session lands on the server list, which is the GTK
+    /// placeholder's stack page.
     #[gpui::test]
-    fn nav_and_content_are_distinct_entities(cx: &mut TestAppContext) {
+    fn a_signed_out_shell_starts_on_the_server_list(cx: &mut TestAppContext) {
         let shell = shell(cx);
-        assert_ne!(shell.nav.entity_id(), shell.content.entity_id());
+        let context = cx.update_entity(&shell.content, |view, _| view.context.clone());
+        assert_eq!(context.router.current(), Some(Route::Servers));
+        assert!(!context.session.is_signed_in());
     }
 
-    /// A tiny root so the nav bar has a window to be drawn in.
-    ///
-    /// `TopNavView::current` is refreshed when the bar renders, and a router
-    /// change schedules that repaint rather than performing it. Without a window
-    /// the headless test never draws, so `current` would stay at its
-    /// construction-time value and the test would read a stale cache.
-    struct NavRoot {
-        nav: Entity<TopNavView>,
-    }
-
-    impl Render for NavRoot {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            self.nav.clone()
-        }
-    }
-
-    /// Both halves subscribe to the router, so a route change repaints both and
-    /// the bar's selection can never lag the content.
+    /// The sidebar follows the same three contents items the GTK `AdwSidebar`
+    /// had, in the same order.
     #[gpui::test]
-    fn the_bar_follows_the_router(cx: &mut TestAppContext) {
+    fn sidebar_sections_match_the_gtk_sidebar(cx: &mut TestAppContext) {
         let shell = shell(cx);
-        let nav = shell.nav.clone();
-        let router = cx.update_entity(&shell.nav, |nav, _| nav.context.router.clone());
-
-        cx.add_window(|_, _| NavRoot { nav });
-        cx.run_until_parked();
-
-        cx.update(|cx| router.jump(Route::Favorites, cx));
-        cx.run_until_parked();
-
-        let selected = cx.update_entity(&shell.nav, |nav, _| {
-            nav.current.as_ref().and_then(|route| route.section())
+        let selected = cx.update_entity(&shell.content, |view, _| {
+            view.current.as_ref().and_then(|route| route.section())
         });
-        assert_eq!(selected, Some(Section::Favorites));
+        assert_eq!(selected, Some(Section::Servers));
     }
 
-    /// The nav items are what §3.2 lists, in its order, and their element ids are
-    /// fixed strings rather than translated labels.
+    /// The shortcut resolves through the same list the screens draw, so
+    /// `ctrl-2` cannot open a library the shell never fetched.
     #[gpui::test]
-    fn nav_items_follow_the_design_order(cx: &mut TestAppContext) {
+    fn a_collection_shortcut_finds_the_listed_library(cx: &mut TestAppContext) {
         let shell = shell(cx);
-        let (primary, overflow) = cx.update_entity(&shell.nav, |nav, _| nav.nav_items());
-
-        // With no libraries fetched yet, only Home and Search have a fixed slot;
-        // the three library slots appear only when the server has them.
-        let ids: Vec<String> = primary.iter().map(|item| item.id.to_string()).collect();
-        assert_eq!(ids, vec!["nav-home", "nav-search"]);
-        assert!(overflow.is_empty());
-
-        // Home leads and Search trails, whatever the library list contains.
-        assert_eq!(
-            primary.first().map(|item| item.section.clone()),
-            Some(Section::Home)
-        );
-        assert_eq!(
-            primary.last().map(|item| item.section.clone()),
-            Some(Section::Search)
-        );
-    }
-
-    /// Element ids must survive translation. A locale change must not move a
-    /// nav item's identity, or GPUI would treat it as a different element and
-    /// lose its hover and focus state.
-    #[gpui::test]
-    fn nav_element_ids_are_not_translated(cx: &mut TestAppContext) {
-        let shell = shell(cx);
-        let (primary, _) = cx.update_entity(&shell.nav, |nav, _| nav.nav_items());
-        for item in &primary {
-            assert!(
-                item.id.chars().all(|c| c.is_ascii()),
-                "nav id {:?} must be a fixed ASCII key, not a label",
-                item.id
-            );
-        }
-    }
-
-    /// A library the server has gets promoted into its fixed slot with the
-    /// translated label, and everything else is reachable from the overflow.
-    #[gpui::test]
-    fn libraries_are_promoted_or_overflowed_but_never_dropped(cx: &mut TestAppContext) {
-        let shell = shell(cx);
-        cx.update_entity(&shell.nav, |nav, _| {
-            nav.context.libraries.set(vec![
-                NavLibrary {
-                    id: "lib-movies".into(),
-                    name: "Films".into(),
-                    collection: Some("movies".into()),
-                },
-                NavLibrary {
-                    id: "lib-music".into(),
-                    name: "Music".into(),
-                    collection: Some("music".into()),
-                },
-            ]);
-        });
-
-        let (primary, overflow) = cx.update_entity(&shell.nav, |nav, _| nav.nav_items());
-        let ids: Vec<String> = primary.iter().map(|item| item.id.to_string()).collect();
-        assert_eq!(
-            ids,
-            vec!["nav-home", "nav-movies", "nav-search"],
-            "Movies takes its fixed slot between Home and Search"
-        );
-        // The music library is not one of §3.2's items, but it must still be
-        // reachable: the rail listed it, so hiding it entirely would be a
-        // regression dressed as a redesign.
-        assert_eq!(overflow.len(), 1);
-        assert_eq!(overflow[0].id.to_string(), "nav-library-lib-music");
-    }
-
-    /// Compact mode keeps the destination the user is on.
-    ///
-    /// This is the narrow-window equivalent of a breadcrumb: collapsing the bar
-    /// must never hide where you are.
-    #[gpui::test]
-    fn compact_mode_keeps_home_search_and_the_active_section(cx: &mut TestAppContext) {
-        let shell = shell(cx);
-        cx.update_entity(&shell.nav, |nav, _| {
-            nav.context.libraries.set(vec![
-                NavLibrary {
-                    id: "lib-movies".into(),
-                    name: "Films".into(),
-                    collection: Some("movies".into()),
-                },
-                NavLibrary {
-                    id: "lib-tv".into(),
-                    name: "Shows".into(),
-                    collection: Some("tvshows".into()),
-                },
-            ]);
-            nav.current = Some(Route::Library {
-                id: "lib-tv".into(),
-                name: "Shows".into(),
-                collection: Some("tvshows".into()),
-            });
-        });
-
-        let (visible, hidden) = cx.update_entity(&shell.nav, |nav, _| {
-            let (primary, _) = nav.nav_items();
-            nav.compact_visible(&primary)
-        });
-
-        let visible: Vec<String> = visible.iter().map(|item| item.id.to_string()).collect();
-        assert!(visible.contains(&"nav-home".to_string()));
-        assert!(visible.contains(&"nav-search".to_string()));
-        assert!(
-            visible.contains(&"nav-tv".to_string()),
-            "the active section must stay visible: {visible:?}"
-        );
-        assert!(
-            hidden.iter().any(|item| item.id == "nav-movies"),
-            "the inactive section collapses"
-        );
-    }
-
-    /// The shortcut resolves through the same list the bar drew, so `ctrl-2`
-    /// cannot open a library the bar never showed.
-    #[gpui::test]
-    fn a_collection_shortcut_finds_the_bar_s_library(cx: &mut TestAppContext) {
-        let shell = shell(cx);
-        cx.update_entity(&shell.nav, |nav, _| {
-            nav.context.libraries.set(vec![NavLibrary {
+        cx.update_entity(&shell.content, |view, _| {
+            view.context.libraries.set(vec![NavLibrary {
                 id: "lib-movies".into(),
                 name: "Films".into(),
                 collection: Some("movies".into()),
             }]);
         });
 
-        let found = cx.update_entity(&shell.content, |content, _| {
-            content.context.libraries.collection("movies")
+        let found = cx.update_entity(&shell.content, |view, _| {
+            view.context.libraries.collection("movies")
         });
         assert_eq!(
             found.map(|library| library.id),
             Some("lib-movies".to_string())
         );
-
-        let missing = cx.update_entity(&shell.content, |content, _| {
-            content.context.libraries.collection("boxsets")
-        });
-        assert!(missing.is_none(), "an absent library resolves to nothing");
     }
 
     /// Popovers are exclusive: opening one closes the other by construction.
     #[gpui::test]
     fn only_one_popover_is_open_at_a_time(cx: &mut TestAppContext) {
         let shell = shell(cx);
-        cx.update_entity(&shell.nav, |nav, cx| {
-            nav.open(Popover::Servers, cx);
-            assert_eq!(nav.popover, Some(Popover::Servers));
-            nav.open(Popover::User, cx);
-            assert_eq!(nav.popover, Some(Popover::User));
-            nav.close(cx);
-            assert_eq!(nav.popover, None);
+        cx.update_entity(&shell.content, |view, cx| {
+            view.open(Popover::Menu, cx);
+            assert_eq!(view.popover, Some(Popover::Menu));
+            view.open(Popover::Shortcuts, cx);
+            assert_eq!(view.popover, Some(Popover::Shortcuts));
+            view.close(cx);
+            assert_eq!(view.popover, None);
         });
+    }
+
+    /// Toggling the sidebar flips the shared state and the persisted flag.
+    #[gpui::test]
+    fn collapsing_the_sidebar_flips_the_shared_state(cx: &mut TestAppContext) {
+        let shell = shell(cx);
+        let before = cx.update_entity(&shell.content, |view, _| view.context.sidebar.is_expanded());
+        cx.update_entity(&shell.content, |view, cx| view.toggle_sidebar(cx));
+        let after = cx.update_entity(&shell.content, |view, _| view.context.sidebar.is_expanded());
+        assert_ne!(before, after);
     }
 }

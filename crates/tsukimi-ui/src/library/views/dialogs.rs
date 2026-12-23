@@ -74,7 +74,6 @@ struct Hit {
 
 /// A dialog over the detail page.
 pub struct DialogView {
-    nav: Nav,
     session: Session,
     kind: DialogKind,
     /// The item the dialog acts on, including its type and current metadata.
@@ -88,6 +87,7 @@ pub struct DialogView {
     save_state: Load<()>,
     /// A one-line note under the buttons: what was applied, or why it failed.
     status: Option<String>,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl DialogView {
@@ -106,9 +106,9 @@ impl DialogView {
         if let Some(overview) = item.overview.clone() {
             overview_input.update(cx, |input, cx| input.set_text(overview, cx));
         }
+        let theme_watch = Theme::observe_repaint(cx);
 
         Self {
-            nav,
             session,
             kind,
             item,
@@ -120,6 +120,7 @@ impl DialogView {
             missing: Load::Idle,
             save_state: Load::Idle,
             status: None,
+            _theme_watch: Some(theme_watch),
         }
     }
 
@@ -455,6 +456,9 @@ impl DialogView {
 
 impl Render for DialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe_repaint(cx));
+        }
         let theme = *Theme::current(cx);
         let kind = self.kind;
 

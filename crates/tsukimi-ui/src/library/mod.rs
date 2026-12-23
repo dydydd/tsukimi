@@ -23,11 +23,13 @@
 //! it binds the text-input keys. [`shell::open`] builds the shell.
 
 pub mod actions;
+pub mod cache;
 pub mod data;
 pub mod nav;
 pub mod playback;
 pub mod router;
 pub mod shell;
+pub(crate) mod shell_icons;
 pub mod text_input;
 pub mod views;
 pub mod widgets;

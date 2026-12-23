@@ -26,6 +26,7 @@
 pub mod danmaku;
 pub mod danmaku_overlay;
 pub mod danmaku_search;
+pub mod mini_player;
 pub mod now_playing;
 pub mod options;
 pub mod player;
@@ -47,6 +48,7 @@ pub use danmaku_search::{
     DanmakuStatus,
     MatchCandidate,
 };
+pub use mini_player::MiniPlayer;
 pub use now_playing::NowPlaying;
 pub use options::{
     PlayerOptions,
@@ -57,6 +59,8 @@ pub use player::PlayerView;
 pub use service::{
     PlaybackService,
     PlaybackTransport,
+    PlayerChrome,
+    PlayerViews,
     attach_root,
 };
 pub use transport::{

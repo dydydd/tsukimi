@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
+            AtomicU8,
             AtomicU64,
             Ordering,
         },
@@ -32,6 +33,7 @@ use parking_lot::Mutex;
 
 use crate::render::{
     DEFAULT_PIXEL_FORMAT,
+    FrameBytes,
     MpvRenderer,
     video_size,
 };
@@ -42,8 +44,9 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     /// Tightly packed BGRA, `width * height * 4` bytes, top-down with opaque
-    /// alpha.
-    pub bgra: Arc<[u8]>,
+    /// alpha. Shared by pointer: the renderer recycles the allocation once the
+    /// last reader of a frame is gone.
+    pub bgra: Arc<FrameBytes>,
     /// Playback position the frame belongs to, in seconds, when known.
     pub timestamp: Option<f64>,
 }
@@ -112,6 +115,79 @@ pub type Result<T> = std::result::Result<T, PlayerError>;
 
 /// Shared handle to the newest decoded frame.
 pub type FrameSink = Arc<Mutex<Option<VideoFrame>>>;
+
+/// Pending work reported by [`MpvPlayer::take_wake`].
+///
+/// The flags are a coalescing set, not a queue: a reason that arrives while an
+/// earlier one is unread cannot be lost, because it is a separate bit. A false
+/// bit only costs a cheap check, never a missed frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WakeReasons {
+    /// The event thread forwarded at least one [`PlayerEvent`].
+    pub events: bool,
+    /// mpv's render update callback fired: a frame may need rendering.
+    pub frame: bool,
+    /// The renderer was invalidated (resize, repaint, stream reset): render
+    /// even without a new mpv frame.
+    pub repaint: bool,
+}
+
+impl WakeReasons {
+    const EVENTS: u8 = 1 << 0;
+    const FRAME: u8 = 1 << 1;
+    const REPAINT: u8 = 1 << 2;
+
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            events: bits & Self::EVENTS != 0,
+            frame: bits & Self::FRAME != 0,
+            repaint: bits & Self::REPAINT != 0,
+        }
+    }
+
+    /// Whether nothing needs attention besides "ask again".
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+}
+
+/// Pending-work flags shared by the mpv threads and the UI loop.
+///
+/// The render update callback runs on an mpv-internal thread and must not call
+/// mpv. It also **must not wake the UI task**: gpui's foreground tasks use a
+/// thread-local waker (`gpui_scheduler::LocalExecutor`), and waking one from an
+/// mpv thread is neither supported by that executor nor deterministic under the
+/// test scheduler. So the callback only sets an atomic bit here; the UI's own
+/// loop samples it on the main thread.
+///
+/// The bits are a coalescing set, not a queue: a 120 Hz stream sets one bit and
+/// can never build a backlog, and a bit that is set while the UI is busy is
+/// still read by the next sample.
+pub(crate) struct WakeSignal {
+    bits: AtomicU8,
+}
+
+impl WakeSignal {
+    pub(crate) const EVENTS: u8 = WakeReasons::EVENTS;
+    pub(crate) const FRAME: u8 = WakeReasons::FRAME;
+    pub(crate) const REPAINT: u8 = WakeReasons::REPAINT;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            bits: AtomicU8::new(0),
+        }
+    }
+
+    /// Records `bits`. Safe to call from any thread, including mpv's render
+    /// callback; never blocks and never touches another thread's waker.
+    pub(crate) fn raise(&self, bits: u8) {
+        self.bits.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    fn take(&self) -> WakeReasons {
+        WakeReasons::from_bits(self.bits.swap(0, Ordering::AcqRel))
+    }
+}
 
 /// How long a caller waits for the command thread before giving up.
 ///
@@ -239,6 +315,18 @@ pub enum PropertyChange {
     Speed(f64),
     /// True while buffering.
     PausedForCache(bool),
+    /// The end of the current file has been reached.
+    ///
+    /// With `keep-open=yes` mpv pauses at the end and the flag stays set until a
+    /// seek, a new file, or a stop makes it unavailable; so the UI must act on the
+    /// rising edge only, and treat `None` as "not at the end" so a manual stop or
+    /// a replaced file can never be mistaken for an end of stream.
+    EofReached(bool),
+    /// End of the demuxer cache as a position in the file, or `None` when mpv
+    /// reports the cache as unavailable (a local file with caching off). The
+    /// buffered bar draws no fill in that case rather than keeping a stale extent;
+    /// a value behind the playhead (an empty cache) simply draws no fill either.
+    CacheTime(Option<f64>),
 }
 
 /// Options that must be applied before `mpv_initialize`.
@@ -267,10 +355,13 @@ pub struct MpvOptions {
 impl Default for MpvOptions {
     fn default() -> Self {
         Self {
-            // Hardware decoding is meaningless for the software renderer (the
-            // frame would have to be read back to system memory anyway), so the
-            // default is honest rather than optimistic.
-            hwdec: "no".to_string(),
+            // Hardware decoding offloads the codec to the GPU's decode engine.
+            // The software render context still needs the *frames* in system
+            // memory, so mpv downloads them after decoding; that copy is far
+            // cheaper than decoding a 4K stream on the CPU. `auto-safe` lets mpv
+            // fall back to software when no decoder initialises, and
+            // `report_decode_path` logs which path was taken.
+            hwdec: "auto-safe".to_string(),
             audio_channels: "auto-safe".to_string(),
             subtitle_font_size: 55.0,
             volume: 100.0,
@@ -322,6 +413,25 @@ enum Request {
     },
     PumpFrame {
         reply: Option<Reply<Option<(u32, u32)>>>,
+    },
+    /// Invalidates the renderer and asks the UI to pump a repaint.
+    Repaint,
+    /// Forgets the previous stream's render state and sink frame.
+    ResetStream,
+    /// Pumps the renderer and hands back the frame it just published.
+    ///
+    /// A caller that converts the frame off this thread must know *which* frame
+    /// it got: reading the shared sink afterwards would race a `loadfile` that
+    /// replaced the stream in between.
+    PumpVideoFrame {
+        reply: Option<Reply<Option<VideoFrame>>>,
+    },
+    PumpImage {
+        reply: Reply<Option<image::Frame>>,
+    },
+    /// Pins the render surface size; `None` returns to the video's own size.
+    SetRenderSize {
+        size: Option<(u32, u32)>,
     },
     Shutdown,
 }
@@ -469,7 +579,13 @@ pub fn read_tracks(mpv: &Mpv) -> Vec<Track> {
 }
 
 /// Which observed properties the event thread forwards.
-const OBSERVED: [(u64, &str, Format); 7] = [
+///
+/// `eof-reached` is observed rather than polled: with `keep-open=yes` the core
+/// stays paused at the end of the file, so the rising edge of this flag is the
+/// only point at which an auto-advance or a loop may fire, and it must arrive
+/// even if the UI never asks again. `demuxer-cache-time` is the buffered bar's
+/// only input and is absent (`None`) when the cache is inactive.
+const OBSERVED: [(u64, &str, Format); 9] = [
     (1, "time-pos", Format::Double),
     (2, "duration", Format::Double),
     (3, "pause", Format::Flag),
@@ -477,6 +593,8 @@ const OBSERVED: [(u64, &str, Format); 7] = [
     (5, "mute", Format::Flag),
     (6, "speed", Format::Double),
     (7, "paused-for-cache", Format::Flag),
+    (8, "eof-reached", Format::Flag),
+    (9, "demuxer-cache-time", Format::Double),
 ];
 
 /// Applies the options that must be set before `mpv_initialize`.
@@ -523,6 +641,8 @@ pub struct MpvPlayer {
     options: MpvOptions,
     /// Bumped for every published frame, so the UI can cheaply detect new video.
     serial: Arc<AtomicU64>,
+    /// Shared with the command thread (render callback) and the event thread.
+    wake: Arc<WakeSignal>,
     command_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -545,9 +665,11 @@ impl MpvPlayer {
         let (ready_tx, ready_rx) = flume::bounded::<std::result::Result<(), PlayerError>>(1);
         let sink: FrameSink = Arc::new(Mutex::new(None));
         let serial = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new(WakeSignal::new());
 
         let thread_sink = Arc::clone(&sink);
         let thread_serial = Arc::clone(&serial);
+        let thread_wake = Arc::clone(&wake);
         let thread_options = options.clone();
         let command_thread = std::thread::Builder::new()
             .name("tsukimi-mpv-command".to_string())
@@ -559,6 +681,7 @@ impl MpvPlayer {
                     ready_tx,
                     thread_sink,
                     thread_serial,
+                    thread_wake,
                 );
             })
             .map_err(|err| PlayerError::Init(format!("cannot spawn the mpv thread: {err}")))?;
@@ -582,6 +705,7 @@ impl MpvPlayer {
             sink,
             options,
             serial,
+            wake,
             command_thread: Mutex::new(Some(command_thread)),
         })
     }
@@ -594,9 +718,18 @@ impl MpvPlayer {
         &self.options
     }
 
-    /// The shared frame slot; the UI polls this from its tick.
+    /// The shared frame slot; the UI reads it after a pump or from its test seam.
     pub fn frame_sink(&self) -> FrameSink {
         Arc::clone(&self.sink)
+    }
+
+    /// Takes the pending reasons recorded since the previous call.
+    ///
+    /// The UI samples this from its own (main-thread) loop; mpv's callback and
+    /// the event thread only set the bits, which is what keeps the notification
+    /// out of another thread's waker.
+    pub fn take_wake(&self) -> WakeReasons {
+        self.wake.take()
     }
 
     /// Counter incremented once per published frame.
@@ -775,9 +908,20 @@ impl MpvPlayer {
         self.optional_double("duration")
     }
 
-    /// Whether the end of the current file has been reached.
+    /// Whether the end of the current file has been reached, read on demand.
+    ///
+    /// The UI does not poll this: the event thread observes `eof-reached` and
+    /// forwards [`PropertyChange::EofReached`] on every change, which is what
+    /// makes an end noticed while the player is paused or minimised. This read
+    /// remains for a caller that wants the state at one specific moment.
     pub fn eof_reached(&self) -> Result<bool> {
-        Ok(self.flag("eof-reached").unwrap_or(false))
+        match self.flag("eof-reached") {
+            Ok(value) => Ok(value),
+            // Before a file is loaded, or after it was unloaded, mpv reports the
+            // property as unavailable; that is "not at the end", not an error.
+            Err(PlayerError::Property(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     fn optional_double(&self, name: &str) -> Result<Option<f64>> {
@@ -850,11 +994,53 @@ impl MpvPlayer {
         self.call(|reply| Request::PumpFrame { reply: Some(reply) })
     }
 
-    /// Asks the command thread to re-render even without a new mpv frame.
+    /// Renders the newest frame and returns it, so the caller can convert it on
+    /// another thread without reading the sink again.
+    pub fn pump_video_frame(&self) -> Result<Option<VideoFrame>> {
+        if !self.options.video {
+            return Ok(None);
+        }
+        self.call(|reply| Request::PumpVideoFrame { reply: Some(reply) })
+    }
+
+    /// Return an owned BGRA image for a single consumer, bypassing the shared
+    /// frame sink. This consumes the same update as `pump_video_frame`.
+    pub fn pump_image(&self) -> Result<Option<image::Frame>> {
+        if !self.options.video {
+            return Ok(None);
+        }
+        self.call(|reply| Request::PumpImage { reply })
+    }
+
+    /// Asks the command thread to re-render the current frame even without a new
+    /// mpv frame, and raises the repaint flag the UI's next sample reads.
+    ///
+    /// Fire-and-forget: the caller is the UI layout or a wake path, and waiting
+    /// for a round-trip there would stall the work that needs the repaint.
     pub fn request_repaint(&self) {
-        // Fire-and-forget: a dropped request means the thread is gone, which the
-        // next real call will report.
-        let _ = self.requests.send(Request::PumpFrame { reply: None });
+        let _ = self.requests.send(Request::Repaint);
+    }
+
+    /// Puts the renderer back to its pre-load state for a new stream.
+    ///
+    /// Clears the published size and the pinned target so the previous file's
+    /// picture cannot be redrawn into the new stream's first frames, and drops
+    /// the sink's frame. Sent before [`MpvPlayer::load`] so the command thread
+    /// applies it first.
+    pub fn reset_stream(&self) {
+        let _ = self.requests.send(Request::ResetStream);
+    }
+
+    /// Pins the size the software renderer produces, or returns it to the
+    /// video's own size with `None`.
+    ///
+    /// Fire-and-forget like [`MpvPlayer::request_repaint`]: the caller is the UI
+    /// layout, and waiting for a round-trip there would stall the frame it is
+    /// laying out. The renderer re-renders the current frame at the new size on
+    /// its next pump, which is what makes a window resize take effect while
+    /// playback is paused.
+    pub fn set_render_size(&self, size: Option<(u32, u32)>) {
+        let _ = self.requests.send(Request::SetRenderSize { size });
     }
 
     /// Stops the player and joins both background threads.
@@ -877,7 +1063,7 @@ impl Drop for MpvPlayer {
 fn command_loop(
     options: &MpvOptions, requests: flume::Receiver<Request>, events: flume::Sender<PlayerEvent>,
     ready: flume::Sender<std::result::Result<(), PlayerError>>, sink: FrameSink,
-    serial: Arc<AtomicU64>,
+    serial: Arc<AtomicU64>, wake: Arc<WakeSignal>,
 ) {
     let options = options.clone();
     let mpv = match Mpv::with_initializer(|initializer| configure(initializer, &options)) {
@@ -895,7 +1081,7 @@ fn command_loop(
     // only one render context per mpv core, so it is built exactly once here and
     // kept for the lifetime of the thread.
     let mut renderer = if options.video {
-        match MpvRenderer::new(&mpv, options.pixel_format.clone()) {
+        match MpvRenderer::new(&mpv, options.pixel_format.clone(), Arc::clone(&wake)) {
             Ok(renderer) => Some(renderer),
             Err(err) => {
                 let _ = ready.send(Err(err));
@@ -906,7 +1092,7 @@ fn command_loop(
         None
     };
 
-    if let Err(err) = spawn_event_thread(&mpv, &options, events.clone()) {
+    if let Err(err) = spawn_event_thread(&mpv, &options, events.clone(), Arc::clone(&wake)) {
         let _ = ready.send(Err(err));
         return;
     }
@@ -914,7 +1100,6 @@ fn command_loop(
     let _ = ready.send(Ok(()));
     tracing::debug!(target: "tsukimi::mpv", "mpv command thread ready");
 
-    let mut pending_seek: Option<f64> = None;
     loop {
         let request = match requests.recv() {
             Ok(request) => request,
@@ -958,23 +1143,52 @@ fn command_loop(
                 position,
                 reply,
             } => {
-                let start = match position {
-                    Some(position) if position > 0.0 => format!("{position:.6}"),
-                    _ => "0".to_string(),
-                };
-                let result = mpv
-                    .command("loadfile", &[url.as_str(), "replace", &start])
-                    .map_err(|err| PlayerError::Command(format!("loadfile `{url}`: {err}")));
-
-                // A start position of 0 needs no seek; anything else waits until
-                // `duration` is readable, which means the demuxer is ready. mpv
-                // applies `options/start` only at load time, and a seek issued
-                // before the file is loaded is silently dropped.
-                pending_seek = position.filter(|position| *position > 0.0);
+                // Since mpv 0.38 argument three is a playlist index. Keep the
+                // start time local to this file so it applies before the first
+                // frame and cannot trigger a delayed seek in another stream.
+                let result = match position.filter(|time| time.is_finite() && *time > 0.0) {
+                    Some(seconds) => {
+                        let start = format!("start={seconds:.6}");
+                        match mpv.command("loadfile", &[&url, "replace", "-1", &start]) {
+                            // Older mpv takes the options in argument three.
+                            Err(libmpv2::Error::Raw(libmpv2::mpv_error::InvalidParameter)) => {
+                                mpv.command("loadfile", &[&url, "replace", &start])
+                            }
+                            result => result,
+                        }
+                    }
+                    None => mpv.command("loadfile", &[&url, "replace"]),
+                }
+                .map_err(|err| {
+                    PlayerError::Command(format!("loadfile `{}`: {err}", redact_url(&url)))
+                });
 
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
+            }
+            Request::SetRenderSize { size } => {
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.set_target_size(size);
+                    // A resize must be rendered even while the player is paused,
+                    // so the UI is told there is a reason to pump.
+                    wake.raise(WakeSignal::REPAINT);
+                }
+            }
+            Request::Repaint => {
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.invalidate();
+                    wake.raise(WakeSignal::REPAINT);
+                }
+            }
+            Request::ResetStream => {
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.reset_stream();
+                }
+                // The sink may still hold the previous file's picture. Clearing
+                // it here, in command-thread order, cannot race a later load or
+                // be overwritten by an earlier pump's reply.
+                sink.lock().take();
             }
             Request::PumpFrame { reply } => {
                 let result = match renderer.as_mut() {
@@ -988,13 +1202,33 @@ fn command_loop(
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
-
-                if let Some(position) = pending_seek
-                    && mpv.get_property::<f64>("duration").is_ok()
-                {
-                    let _ = mpv.command("seek", &[&format!("{position:.6}"), "absolute"]);
-                    pending_seek = None;
+            }
+            Request::PumpVideoFrame { reply } => {
+                let result = match renderer.as_mut() {
+                    Some(renderer) => renderer.render(&mpv, &sink, &serial).map(|published| {
+                        // Only a publish this request made may be handed back; the
+                        // previous frame in the sink is not news.
+                        published.and_then(|_| sink.lock().clone())
+                    }),
+                    None => Ok(None),
+                };
+                if let Err(err) = &result {
+                    tracing::warn!(target: "tsukimi::mpv", %err, "frame render failed");
                 }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
+            }
+            Request::PumpImage { reply } => {
+                let result = match renderer.as_mut() {
+                    Some(renderer) => renderer.render_image(&mpv),
+                    None => Ok(None),
+                };
+                if let Ok(Some(_)) = &result {
+                    sink.lock().take();
+                    serial.fetch_add(1, Ordering::Release);
+                }
+                let _ = reply.send(result);
             }
             Request::Shutdown => break,
         }
@@ -1008,7 +1242,7 @@ fn command_loop(
 
 /// Spawns the event thread, which owns a child `mpv_handle`.
 fn spawn_event_thread(
-    mpv: &Mpv, options: &MpvOptions, events: flume::Sender<PlayerEvent>,
+    mpv: &Mpv, options: &MpvOptions, events: flume::Sender<PlayerEvent>, wake: Arc<WakeSignal>,
 ) -> Result<()> {
     // A separate client handle gets its own event queue, so the command thread
     // never blocks reading events off the same queue it writes commands to.
@@ -1056,7 +1290,7 @@ fn spawn_event_thread(
     let thread_events = events.clone();
     std::thread::Builder::new()
         .name("tsukimi-mpv-events".to_string())
-        .spawn(move || event_loop(client, thread_events))
+        .spawn(move || event_loop(client, thread_events, wake))
         .map_err(|err| PlayerError::Init(format!("cannot spawn the mpv event thread: {err}")))?;
 
     Ok(())
@@ -1084,8 +1318,49 @@ fn log_level_name(level: LogLevel) -> &'static str {
 }
 
 /// Body of the event thread. Owns the child `Mpv` handle for its lifetime.
-fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>) {
+/// Reports the decoder mpv actually selected for the file that just loaded.
+///
+/// `hwdec-current` is mpv's answer, not ours: it is `no` when the requested
+/// hardware decoder did not initialise and mpv fell back to software. That
+/// distinction is invisible from the options alone, so it is logged per file
+/// rather than once at startup — a stream can be undecodable in hardware while
+/// the next one is not (10-bit HEVC on an older GPU, for instance).
+fn report_decode_path(client: &Mpv) {
+    let hwdec = client
+        .get_property::<String>("hwdec-current")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let decoder = client
+        .get_property::<String>("video-decoder")
+        .ok()
+        .filter(|value| !value.is_empty());
+
+    match hwdec.as_deref() {
+        // No video track at all: an audio item, nothing to report.
+        None if decoder.is_none() => {}
+        Some("no") => tracing::warn!(
+            target: "tsukimi::mpv",
+            decoder = decoder.as_deref().unwrap_or("unknown"),
+            "hardware decoding unavailable for this stream; using software decode"
+        ),
+        Some(hwdec) => tracing::info!(
+            target: "tsukimi::mpv",
+            hwdec,
+            decoder = decoder.as_deref().unwrap_or("unknown"),
+            "hardware decoding active"
+        ),
+        None => tracing::info!(
+            target: "tsukimi::mpv",
+            decoder = decoder.as_deref().unwrap_or("unknown"),
+            "video decode path selected"
+        ),
+    }
+}
+
+fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>, wake: Arc<WakeSignal>) {
     let mut video_size = None;
+    // Whether `hwdec-current` has been reported for the current file.
+    let mut decode_reported = true;
 
     loop {
         // Block for a while, but not forever, so a parent-side disconnect is
@@ -1116,6 +1391,10 @@ fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>) {
                 if let Some((width, height)) = video_size {
                     let _ = events.send(PlayerEvent::VideoSizeChanged { width, height });
                 }
+                // mpv has not selected a decoder yet at `FileLoaded`; the decode
+                // path is reported from `PlaybackRestart` instead, once the first
+                // frame is actually being produced.
+                decode_reported = false;
                 PlayerEvent::FileLoaded { duration }
             }
             Event::EndFile(reason) => {
@@ -1129,7 +1408,13 @@ fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>) {
                     error: None,
                 }
             }
-            Event::PlaybackRestart => PlayerEvent::PlaybackRestart,
+            Event::PlaybackRestart => {
+                if !decode_reported && video_size.is_some() {
+                    report_decode_path(&client);
+                    decode_reported = true;
+                }
+                PlayerEvent::PlaybackRestart
+            }
             Event::Seek => PlayerEvent::Seeking(true),
             Event::VideoReconfig => {
                 let current = video_size_now(&client);
@@ -1163,6 +1448,14 @@ fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>) {
                     ("paused-for-cache", PropertyData::Flag(value)) => {
                         PropertyChange::PausedForCache(value)
                     }
+                    // Unavailable means "not at the end" and "cache unknown", so
+                    // both states clear rather than being dropped as stale.
+                    ("eof-reached", PropertyData::Flag(value)) => PropertyChange::EofReached(value),
+                    ("eof-reached", PropertyData::None) => PropertyChange::EofReached(false),
+                    ("demuxer-cache-time", PropertyData::Double(value)) => {
+                        PropertyChange::CacheTime(Some(value))
+                    }
+                    ("demuxer-cache-time", PropertyData::None) => PropertyChange::CacheTime(None),
                     // Any other name/format pairing is not something we asked for.
                     _ => continue,
                 };
@@ -1176,7 +1469,9 @@ fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>) {
             } => PlayerEvent::Log {
                 prefix: prefix.to_string(),
                 level: log_level,
-                text: text.to_string(),
+                // mpv's own messages can quote the URL it failed to open, token
+                // and all, so the text is scrubbed before it leaves the thread.
+                text: redact_urls(text),
             },
             Event::QueueOverflow => PlayerEvent::QueueOverflow,
             Event::Shutdown => {
@@ -1195,11 +1490,153 @@ fn event_loop(client: Mpv, events: flume::Sender<PlayerEvent>) {
             // The UI dropped the receiver; stop pumping.
             break;
         }
+        // A wake per forwarded event is fine: the channel holds one token and
+        // the UI drains the queue, so a burst collapses into one repaint.
+        wake.raise(WakeSignal::EVENTS);
     }
 }
 
 fn video_size_now(client: &Mpv) -> Option<(u32, u32)> {
     video_size(client)
+}
+
+/// A URL with everything that can carry a credential removed.
+///
+/// Stream URLs put the server's authorization token in the query (`?api_key=`,
+/// `?token=`) and occasionally in the user-info part (`user:pass@host`). Errors
+/// from a failed load are logged and rendered in the player, so neither may ride
+/// along: scheme, host and path are kept, because that is what identifies the
+/// failure without leaking the credential.
+fn redact_url(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or_default();
+    match without_query.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+            format!("{scheme}://{host}")
+        }
+        None => without_query.to_string(),
+    }
+}
+
+/// Replaces every `http`/`https` URL in a free-form message with its redacted
+/// form.
+///
+/// mpv quotes the URL it failed to open in its own log messages, which are
+/// forwarded as [`PlayerEvent::Log`]; scrubbing the whole message catches those
+/// as well as the messages this crate builds itself.
+fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = ["https://", "http://"]
+            .iter()
+            .filter_map(|scheme| rest.find(scheme))
+            .min();
+        let Some(offset) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        // `https://` never contains `http://`, so whichever matched is the
+        // longer if it starts with `https`.
+        let scheme_len = if rest[offset..].starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let start = offset + scheme_len;
+        // A URL ends at whitespace or at the punctuation that surrounds it in a
+        // sentence (`open (https://host/path) failed`).
+        let end = rest[start..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '|')
+            })
+            .map_or(rest.len(), |index| start + index);
+        out.push_str(&rest[..offset]);
+        out.push_str(&redact_url(&rest[offset..end]));
+        rest = &rest[end..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_token_is_removed_from_a_url() {
+        assert_eq!(
+            redact_url("https://jf.example.com/Videos/1/stream?api_key=secret&x=1"),
+            "https://jf.example.com/Videos/1/stream"
+        );
+        assert_eq!(
+            redact_url("http://host:8096/a/b.mkv?token=abc#frag"),
+            "http://host:8096/a/b.mkv"
+        );
+    }
+
+    #[test]
+    fn user_info_credentials_are_removed() {
+        assert_eq!(
+            redact_url("https://user:pass@host/path?api_key=secret"),
+            "https://host/path"
+        );
+    }
+
+    #[test]
+    fn a_url_free_message_is_unchanged() {
+        assert_eq!(
+            redact_urls("loading failed: invalid data"),
+            "loading failed: invalid data"
+        );
+        assert_eq!(redact_urls(""), "");
+    }
+
+    #[test]
+    fn every_url_in_a_message_is_redacted() {
+        assert_eq!(
+            redact_urls("open https://a/x?api_key=1 failed; tried http://b/y?t=2 too"),
+            "open https://a/x failed; tried http://b/y too"
+        );
+    }
+
+    #[test]
+    fn punctuation_around_a_url_is_kept() {
+        assert_eq!(
+            redact_urls("open (https://host/path?api_key=secret) failed"),
+            "open (https://host/path) failed"
+        );
+    }
+
+    #[test]
+    fn repeated_redaction_terminates() {
+        let message = "https://a?x=1 https://b?y=2 http://c?z=3";
+        assert_eq!(redact_urls(message), "https://a https://b http://c");
+    }
+
+    /// The render callback only sets bits, so a burst must collapse into one set
+    /// of reasons and a second read must see nothing.
+    #[test]
+    fn wake_reasons_coalesce_and_clear() {
+        let wake = WakeSignal::new();
+        wake.raise(WakeSignal::FRAME);
+        wake.raise(WakeSignal::FRAME);
+        wake.raise(WakeSignal::EVENTS);
+
+        let reasons = wake.take();
+        assert!(reasons.frame, "a frame callback is reported once");
+        assert!(reasons.events);
+        assert!(!reasons.repaint);
+        assert!(wake.take().is_empty(), "reading clears the set");
+
+        wake.raise(WakeSignal::REPAINT);
+        assert_eq!(
+            wake.take(),
+            WakeReasons {
+                events: false,
+                frame: false,
+                repaint: true,
+            }
+        );
+    }
 }
 
 use std::ffi::CString;

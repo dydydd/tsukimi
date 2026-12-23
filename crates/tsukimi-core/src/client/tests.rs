@@ -296,6 +296,21 @@ fn stream_url_uses_an_absolute_path_verbatim() {
 }
 
 #[test]
+fn a_windows_path_on_the_server_is_not_a_stream_url() {
+    let client = client();
+    let source = MediaSource {
+        id: "version".into(),
+        item_id: Some("movie".into()),
+        container: Some("mkv".into()),
+        path: Some(r"D:\Movies\Feature.mkv".into()),
+        ..MediaSource::default()
+    };
+    let stream = client.stream_url(&source, None).expect("direct play");
+    assert!(stream.url.contains("Videos/movie/stream.mkv"));
+    assert!(stream.url.contains("MediaSourceId=version"));
+}
+
+#[test]
 fn stream_url_falls_back_to_direct_play() {
     let client = client();
     let source = MediaSource {

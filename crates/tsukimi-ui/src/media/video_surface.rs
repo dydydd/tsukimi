@@ -23,24 +23,12 @@
 //! swap "to convert RGBA to BGRA" would invert red and blue, and on the
 //! `Rgba8Unorm` fallback path it would invert them twice.
 //!
-//! # One copy per frame, and why it is unavoidable
+//! # Ownership
 //!
-//! GPUI 0.3 offers no way to hand it an existing pixel buffer:
-//! `Frame::new` takes ownership of the `Vec`, `RenderImage` stores it in a private
-//! `data` field, and the only accessor afterwards is `as_bytes(&self) -> &[u8]`.
-//! There is no `into_buffer`, so bytes handed over cannot be recovered.
-//!
-//! The other direction is blocked too: the renderer publishes each frame as
-//! `Arc<[u8]>`, and `Arc::<[u8]>::try_unwrap` requires `T: Sized`, which a slice is
-//! not — so the allocation behind a published frame cannot be taken back either.
-//!
-//! So this does `frame.bgra.len()` bytes of memcpy per frame and nothing else. At
-//! 1080p that is ~8 MiB, once per displayed frame. It is measurable but not the
-//! bottleneck: the software renderer has already written the frame to memory, and
-//! GPUI will copy into its atlas regardless. Revisit only if a streaming profile
-//! shows this copy dominating — the fix would be in `tsukimi-mpv` (publish a
-//! reusable `Vec`-backed handle) plus a GPUI that accepts borrowed pixels, not in
-//! call sites.
+//! The background pump moves an owned `image::Frame` from `MpvPlayer::pump_image`
+//! directly into GPUI. This removes a full BGRA copy in the application. The
+//! software render target is still in host memory and wgpu uploads it to the atlas.
+//! Only synchronous callers sharing a [`VideoFrame`] need the copy below.
 
 use std::sync::Arc;
 
@@ -173,13 +161,70 @@ pub fn frame_to_render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
         return None;
     }
 
-    // One memcpy. Neither side can donate an allocation: see the module docs.
+    // The shared sink keeps its own copy for other readers.
     let pixels: Vec<u8> = frame.bgra.to_vec();
 
     // `from_raw` re-checks `width * height * 4 == pixels.len()`; that invariant
     // was established above, so the `Option` is only being acknowledged.
     let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new([Frame::new(buffer)])))
+}
+
+/// Smallest edge a downscaled render target may have, so a degenerate window
+/// cannot ask the scaler for a useless size.
+const MIN_RENDER_EDGE: u32 = 16;
+
+/// The size the software renderer should produce, or `None` for the source's own
+/// size.
+///
+/// A 4K source shown in a 1080p window costs a 33 MiB upload per frame for pixels
+/// the display cannot show. When the picture is *fitted*, the renderer can be
+/// asked for exactly the physical size the picture occupies, which is a
+/// proportional downscale of the source: the aspect ratio, the visible rectangle
+/// and the number of screen pixels are all unchanged, and the conversion and
+/// upload shrink in proportion.
+///
+/// Returns `None` — i.e. "render at the source size" — when:
+///
+/// * the mode crops, stretches or shows the source at its own size
+///   ([`ScaleMode::Fill`], [`ScaleMode::Stretch`], [`ScaleMode::Native`]), where
+///   the displayed pixels do not correspond to a proportional shrink;
+/// * the source already fits the area, so there is nothing to save;
+/// * either size is degenerate, or the result would be smaller than
+///   [`MIN_RENDER_EDGE`].
+///
+/// `area` is the picture rectangle in *physical* pixels, which is what makes the
+/// downscaled frame land on the screen at a 1:1 pixel ratio.
+pub fn render_target(source: (u32, u32), area: (u32, u32), mode: ScaleMode) -> Option<(u32, u32)> {
+    let (source_width, source_height) = source;
+    let (area_width, area_height) = area;
+    if !matches!(mode, ScaleMode::Fit | ScaleMode::FitSource) {
+        return None;
+    }
+    if source_width < MIN_RENDER_EDGE
+        || source_height < MIN_RENDER_EDGE
+        || area_width == 0
+        || area_height == 0
+    {
+        return None;
+    }
+
+    // The factor `Contain` would apply, clamped to 1 so a small source is never
+    // upscaled into a larger buffer.
+    let factor = (f64::from(area_width) / f64::from(source_width))
+        .min(f64::from(area_height) / f64::from(source_height));
+    if !factor.is_finite() || factor >= 1.0 {
+        return None;
+    }
+
+    // One factor for both axes keeps the aspect ratio; rounding each edge
+    // independently would shift it by up to half a pixel.
+    let width = (f64::from(source_width) * factor).round() as u32;
+    let height = (f64::from(source_height) * factor).round() as u32;
+    if width < MIN_RENDER_EDGE || height < MIN_RENDER_EDGE {
+        return None;
+    }
+    Some((width.min(source_width), height.min(source_height)))
 }
 
 /// The painted video element for one frame, or a placeholder when there is none.
@@ -246,6 +291,7 @@ pub fn zero_origin() -> Bounds<Pixels> {
 mod tests {
     use super::*;
     use gpui::size;
+    use tsukimi_mpv::FrameBytes;
 
     #[test]
     fn encoding_preserves_byte_order() {
@@ -253,7 +299,7 @@ mod tests {
         let frame = VideoFrame {
             width: 1,
             height: 1,
-            bgra: vec![1u8, 2, 3, 4].into(),
+            bgra: Arc::new(FrameBytes::from(vec![1u8, 2, 3, 4])),
             timestamp: None,
         };
 
@@ -279,7 +325,7 @@ mod tests {
         let frame = VideoFrame {
             width: 2,
             height: 1,
-            bgra: vec![9u8, 8, 7, 6, 5, 4, 3, 2].into(),
+            bgra: Arc::new(FrameBytes::from(vec![9u8, 8, 7, 6, 5, 4, 3, 2])),
             timestamp: None,
         };
         let held = frame.bgra.clone();
@@ -294,7 +340,7 @@ mod tests {
         let frame = VideoFrame {
             width: 4,
             height: 4,
-            bgra: vec![0u8; 10].into(),
+            bgra: Arc::new(FrameBytes::from(vec![0u8; 10])),
             timestamp: None,
         };
         assert!(frame_to_render_image(&frame).is_none());
@@ -305,7 +351,7 @@ mod tests {
         let frame = VideoFrame {
             width: 0,
             height: 0,
-            bgra: Vec::new().into(),
+            bgra: Arc::new(FrameBytes::from(Vec::new())),
             timestamp: None,
         };
         assert!(frame_to_render_image(&frame).is_none());
@@ -368,6 +414,69 @@ mod tests {
             "must overflow sideways"
         );
         assert!((f32::from(video.size.height) - 1000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_4k_source_is_targeted_at_the_physical_picture_size() {
+        // 3840x2160 into a 1920x1080 physical rectangle: half size, same aspect.
+        assert_eq!(
+            render_target((3840, 2160), (1920, 1080), ScaleMode::Fit),
+            Some((1920, 1080))
+        );
+        // Letterboxed: a 21:9 film in a 16:9 window is height-bound.
+        assert_eq!(
+            render_target((3840, 1600), (1920, 1080), ScaleMode::Fit),
+            Some((1920, 800))
+        );
+    }
+
+    #[test]
+    fn the_target_keeps_the_source_aspect_ratio() {
+        let (width, height) = render_target((1920, 1080), (1000, 1000), ScaleMode::Fit)
+            .expect("a downscale is needed");
+        let source = 1920.0 / 1080.0;
+        let target = f64::from(width) / f64::from(height);
+        assert!(
+            (source - target).abs() < 0.01,
+            "aspect {source} became {target}"
+        );
+    }
+
+    #[test]
+    fn a_source_that_already_fits_is_not_scaled() {
+        assert_eq!(
+            render_target((1920, 1080), (1920, 1080), ScaleMode::Fit),
+            None
+        );
+        assert_eq!(
+            render_target((1280, 720), (1920, 1080), ScaleMode::Fit),
+            None
+        );
+        assert_eq!(
+            render_target((1280, 720), (1920, 1080), ScaleMode::FitSource),
+            None,
+            "FitSource must never buffer an upscaled copy"
+        );
+    }
+
+    #[test]
+    fn modes_that_crop_or_ignore_the_aspect_are_left_alone() {
+        for mode in [ScaleMode::Fill, ScaleMode::Stretch, ScaleMode::Native] {
+            assert_eq!(
+                render_target((3840, 2160), (1920, 1080), mode),
+                None,
+                "{mode:?} must render at the source size"
+            );
+        }
+    }
+
+    #[test]
+    fn degenerate_sizes_produce_no_target() {
+        assert_eq!(render_target((0, 0), (1920, 1080), ScaleMode::Fit), None);
+        assert_eq!(render_target((1920, 1080), (0, 0), ScaleMode::Fit), None);
+        assert_eq!(render_target((10, 10), (5, 5), ScaleMode::Fit), None);
+        // A window so small the scaler would cost more than it saves.
+        assert_eq!(render_target((1920, 1080), (8, 8), ScaleMode::Fit), None);
     }
 
     #[test]

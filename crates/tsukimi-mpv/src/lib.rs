@@ -2,8 +2,8 @@
 //!
 //! GPUI on Linux exposes no GPU texture import (`NativeView` and `Surface` are
 //! macOS-only) and `ImageSource::Render` accepts only CPU BGRA bytes. So video
-//! is rendered through `MPV_RENDER_API_TYPE_SW` into a shared buffer, which is
-//! then handed to the UI as an [`VideoFrame`].
+//! is rendered through `MPV_RENDER_API_TYPE_SW` into an owned image for GPUI
+//! or a shared [`VideoFrame`] for synchronous readers.
 //!
 //! # Why the raw FFI is used for rendering
 //!
@@ -11,7 +11,9 @@
 //! a single `OpenGl` variant, and `RenderContext::render` hardcodes
 //! `MPV_RENDER_PARAM_FBO`/`FLIP_Y`. There is no way to reach
 //! `MPV_RENDER_API_TYPE_SW` or the `MPV_RENDER_PARAM_SW_*` fields through it, so
-//! [`render::MpvRenderer`] talks to `libmpv2-sys` directly. Everything else
+//! [`render::MpvRenderer`] talks to `libmpv2-sys` directly. The safe API also has
+//! no binding for `mpv_request_log_messages`, which is how the event thread sets
+//! the forwarded log level, so that one call is raw as well. Everything else
 //! (properties, commands, events) goes through the safe `libmpv2` API.
 //!
 //! # Threading model
@@ -32,7 +34,7 @@
 //!      │                              │                          │
 //!      └────────── flume PlayerEvent ◀┼──────────────────────────┘
 //!                                     ▼
-//!                              VideoFrame (Arc<[u8]>) ──▶ UI
+//!                              image::Frame or shared VideoFrame ──▶ UI
 //! ```
 //!
 //! * The **command thread** owns handle A and the `SwRenderer`. Every property
@@ -51,12 +53,22 @@
 //!
 //! # Video frames
 //!
-//! Frames are pulled on demand by [`player::MpvPlayer::pump_frame`], which the UI
-//! calls from its tick. Nothing queues: the newest frame replaces the previous
-//! one in the [`player::FrameSink`], and a pump that finds no new frame renders
-//! nothing, so a paused or stalled player costs no CPU. A future GPU path can
-//! replace `SwRenderer` behind the same `FrameSink` contract without touching
-//! call sites.
+//! The background pump calls [`MpvPlayer::pump_image`] to move a tightly packed
+//! BGRA image directly to GPUI. [`MpvPlayer::pump_video_frame`] and
+//! [`MpvPlayer::pump_frame`] instead publish a shared frame, rotating between
+//! two aligned buffers. All paths consume the same update notification and
+//! avoid allocations and property reads when no frame is due.
+//!
+//! # End of file and properties
+//!
+//! The player is configured with `keep-open=yes`, so a file does not end: the core
+//! pauses on the last frame and stays there until told what to do next. The end is
+//! therefore reported by the observed `eof-reached` property, forwarded as
+//! [`player::PropertyChange::EofReached`] on every change, rather than by
+//! `EndFile` or by a periodic probe. That is what lets the UI apply the end action
+//! once even when the player has already auto-paused or the mini player is what is
+//! mounted. `demuxer-cache-time` is observed the same way for the buffered bar, and
+//! `None` (an unavailable property) means "cache unknown", not "stale".
 //!
 //! Note that `MPV_RENDER_PARAM_ADVANCE_FRAMES` does **not** exist in this
 //! rendering API (checked against `libmpv2-sys` 4.0.1, which binds libmpv client
@@ -68,5 +80,7 @@ pub mod render;
 pub use player::*;
 pub use render::{
     DEFAULT_PIXEL_FORMAT,
+    FrameBytes,
     MpvRenderer,
+    supports_pixel_format,
 };

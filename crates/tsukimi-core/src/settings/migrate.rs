@@ -33,6 +33,18 @@ use super::Settings;
 /// The schema identifier the old release registered.
 const SCHEMA_ID: &str = "moe.tsuna.tsukimi";
 
+/// The theme value the retired build shipped when nobody had chosen one.
+///
+/// The redesign is dark-first (`ThemeSettings::default`), and "follow system"
+/// is a preference a user has to pick, not the absence of one. Importing this
+/// value would silently keep every upgrading profile on the light desktop
+/// theme, so the import skips it; an explicit light or dark choice still wins.
+const LEGACY_DEFAULT_THEME: i32 = 0;
+
+/// The accent the retired build shipped, which its custom-accent toggle
+/// defaulted to on.
+const LEGACY_DEFAULT_ACCENT: &str = "#AEB5FA";
+
 /// Every key of `moe.tsuna.tsukimi.gschema.xml`, in schema order.
 ///
 /// Kept explicit so the import surface is auditable and so the per-key fallback
@@ -137,6 +149,8 @@ pub fn migrate_from_gsettings() -> Option<Settings> {
         }
     }
 
+    drop_untouched_accent(&mut settings);
+
     if applied == 0 {
         tracing::debug!("no setting could be imported; leaving defaults in place");
         return None;
@@ -144,6 +158,23 @@ pub fn migrate_from_gsettings() -> Option<Settings> {
 
     tracing::info!(applied, "imported settings from the previous release");
     Some(settings)
+}
+
+/// Turns off a custom accent that is only the legacy default in disguise.
+///
+/// The old toggle defaulted to on with [`LEGACY_DEFAULT_ACCENT`], so "on" plus
+/// that exact colour is the state of a profile nobody touched rather than a
+/// choice. Importing it would repaint the new design in the old lilac; a
+/// colour the user actually picked is kept.
+fn drop_untouched_accent(settings: &mut Settings) {
+    if settings.theme.use_custom_accent_color
+        && settings
+            .theme
+            .accent_color
+            .eq_ignore_ascii_case(LEGACY_DEFAULT_ACCENT)
+    {
+        settings.theme.use_custom_accent_color = false;
+    }
 }
 
 /// Collects `(key, value-text)` pairs from dconf.
@@ -238,6 +269,29 @@ fn set<T>(slot: &mut T, parsed: Option<T>) -> bool {
     }
 }
 
+/// Removes the obsolete plaintext password from each legacy account object.
+///
+/// Invalid JSON and non-array values are left byte-for-byte alone: migration
+/// must not destroy data it does not understand. Array order, non-object items,
+/// and all other (including unknown) object fields are retained.
+fn strip_legacy_account_passwords(raw: String) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return raw;
+    };
+    let serde_json::Value::Array(accounts) = &mut value else {
+        return raw;
+    };
+
+    for account in accounts {
+        if let serde_json::Value::Object(fields) = account {
+            fields.remove("password");
+        }
+    }
+
+    // Serialization of an already parsed JSON value is infallible.
+    serde_json::to_string(&value).unwrap_or(raw)
+}
+
 impl Settings {
     /// Applies one dconf key, returning whether it was understood.
     ///
@@ -253,7 +307,14 @@ impl Settings {
             "is-force-window" => set(&mut self.window.is_force_window, gvariant::boolean(raw)),
             "is-overlay" => set(&mut self.window.is_overlay, gvariant::boolean(raw)),
 
-            "main-theme" => set(&mut self.theme.mode, gvariant::int(raw).map(Into::into)),
+            // See `LEGACY_DEFAULT_THEME`: understood, but not a choice.
+            "main-theme" => {
+                let value = gvariant::int(raw);
+                if value != Some(LEGACY_DEFAULT_THEME) {
+                    set(&mut self.theme.mode, value.map(Into::into));
+                }
+                value.is_some()
+            }
             "accent-color-code" => set(&mut self.theme.accent_color, gvariant::string(raw)),
             "use-custom-accent-color" => set(
                 &mut self.theme.use_custom_accent_color,
@@ -391,7 +452,10 @@ impl Settings {
             "ytdl" => set(&mut self.network.ytdl, gvariant::boolean(raw)),
 
             "device-uuid" => set(&mut self.account.device_uuid, gvariant::string(raw)),
-            "accounts" => set(&mut self.account.accounts, gvariant::string(raw)),
+            "accounts" => set(
+                &mut self.account.accounts,
+                gvariant::string(raw).map(strip_legacy_account_passwords),
+            ),
 
             _ => false,
         }
@@ -554,10 +618,13 @@ pub mod gvariant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{
-        ItemTextDisplay,
-        Renderer,
-        ThemeMode,
+    use crate::{
+        models::Account,
+        settings::{
+            ItemTextDisplay,
+            Renderer,
+            ThemeMode,
+        },
     };
 
     #[test]
@@ -572,6 +639,39 @@ mod tests {
             GSETTINGS_KEYS.len(),
             "duplicate key in the list"
         );
+    }
+
+    /// The import is dark-first: a profile that never chose a theme keeps the
+    /// new default instead of inheriting "follow system", while an explicit
+    /// choice survives.
+    #[test]
+    fn a_theme_nobody_chose_does_not_override_the_dark_default() {
+        let mut settings = Settings::default();
+
+        assert!(settings.apply_gvariant("main-theme", "uint32 0"));
+        assert_eq!(settings.theme.mode, ThemeMode::Dark);
+
+        assert!(settings.apply_gvariant("main-theme", "1"));
+        assert_eq!(settings.theme.mode, ThemeMode::Light);
+
+        assert!(!settings.apply_gvariant("main-theme", "not a number"));
+    }
+
+    /// The legacy accent toggle defaulted to on with the shipped colour, which
+    /// is not a choice; a colour the user picked is one.
+    #[test]
+    fn an_untouched_accent_is_not_imported_as_a_custom_one() {
+        let mut untouched = Settings::default();
+        untouched.theme.accent_color = LEGACY_DEFAULT_ACCENT.to_string();
+        untouched.theme.use_custom_accent_color = true;
+        drop_untouched_accent(&mut untouched);
+        assert!(!untouched.theme.use_custom_accent_color);
+
+        let mut chosen = Settings::default();
+        chosen.theme.accent_color = "#3584e4".to_string();
+        chosen.theme.use_custom_accent_color = true;
+        drop_untouched_accent(&mut chosen);
+        assert!(chosen.theme.use_custom_accent_color);
     }
 
     #[test]
@@ -639,6 +739,35 @@ mod tests {
         // Untouched keys keep their defaults.
         assert_eq!(settings.window.height, -1);
         assert!((settings.danmaku.font_size - 24.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn legacy_accounts_are_sanitized_and_round_trip_to_the_reader() {
+        let mut settings = Settings::default();
+        let accounts = r#"[{"servername":"First","server":"https://one.example/path/","username":"one","password":"discard-me","port":"9443","user_id":"u1","access_token":"token-1","future":{"keep":true}},{"servername":"Second","server":"http://two.example/","username":"two","port":"8096","user_id":"u2","access_token":"token-2"},"unknown-entry"]"#;
+        let gvariant = format!("'{accounts}'");
+
+        assert!(settings.apply_gvariant("accounts", &gvariant));
+        assert!(!settings.account.accounts.contains("password"));
+
+        let migrated_toml = toml::to_string(&settings).unwrap();
+        let reloaded: Settings = toml::from_str(&migrated_toml).unwrap();
+        let retained: serde_json::Value = serde_json::from_str(&reloaded.account.accounts).unwrap();
+        assert_eq!(retained[0]["future"]["keep"], true);
+        assert_eq!(retained[2], "unknown-entry");
+
+        let array = retained.as_array().unwrap();
+        let first: Account = serde_json::from_value(array[0].clone()).unwrap();
+        let second: Account = serde_json::from_value(array[1].clone()).unwrap();
+        assert_eq!(first.server_url, "https://one.example:9443/path/");
+        assert_eq!(second.server_url, "http://two.example:8096/");
+    }
+
+    #[test]
+    fn account_sanitization_preserves_unrecognized_json_verbatim() {
+        for raw in ["not json", "{\"password\":\"keep\"}"] {
+            assert_eq!(strip_legacy_account_passwords(raw.to_string()), raw);
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! for the login screen and for tests.
 
 use std::sync::{
+    Arc,
     Mutex,
     OnceLock,
 };
@@ -33,6 +34,17 @@ pub struct PlayRequest {
     pub back: Back,
     /// Where to start, in seconds. Non-zero for play-from-resume.
     pub start_seconds: f64,
+    /// The season queue shown by the player. Empty for a standalone title.
+    pub playlist: Vec<MediaItem>,
+    /// The current item's position in `playlist`.
+    pub playlist_index: usize,
+    /// Client retained so selecting another queue entry can negotiate that item.
+    pub client: Option<Arc<JellyfinClient>>,
+    /// Subtitle selected on the detail page, forwarded to every negotiation in
+    /// this request (Jellyfin ignores an index that does not exist on a later item).
+    pub subtitle_stream_index: Option<i64>,
+    /// URL for a selected external subtitle on a direct-play stream.
+    pub subtitle_url: Option<String>,
 }
 
 type Handler = Box<dyn Fn(PlayRequest) + Send + Sync>;
@@ -118,26 +130,66 @@ pub fn play(request: PlayRequest) -> bool {
 pub async fn negotiate(
     client: &JellyfinClient, item: &MediaItem, start_seconds: f64,
 ) -> Result<PlayRequest, tsukimi_core::error::Error> {
-    let request = tsukimi_core::client::PlaybackRequest::playing().start_seconds(start_seconds);
+    negotiate_inner(client, item, start_seconds, None, None, Vec::new(), None).await
+}
+
+/// Negotiates playback with the choices and episode queue from the detail page.
+pub async fn negotiate_with(
+    client: Arc<JellyfinClient>, item: &MediaItem, start_seconds: f64,
+    media_source_id: Option<&str>, subtitle_stream_index: Option<i64>, playlist: Vec<MediaItem>,
+) -> Result<PlayRequest, tsukimi_core::error::Error> {
+    let retained = Arc::clone(&client);
+    negotiate_inner(
+        &client,
+        item,
+        start_seconds,
+        media_source_id,
+        subtitle_stream_index,
+        playlist,
+        Some(retained),
+    )
+    .await
+}
+
+async fn negotiate_inner(
+    client: &JellyfinClient, item: &MediaItem, start_seconds: f64, media_source_id: Option<&str>,
+    subtitle_stream_index: Option<i64>, playlist: Vec<MediaItem>,
+    retained_client: Option<Arc<JellyfinClient>>,
+) -> Result<PlayRequest, tsukimi_core::error::Error> {
+    let mut request = tsukimi_core::client::PlaybackRequest::playing().start_seconds(start_seconds);
+    if let Some(id) = media_source_id {
+        request = request.media_source(id);
+    }
+    if let Some(index) = subtitle_stream_index {
+        request = request.subtitle(index);
+    }
     let info = client.playback_info(&item.id, &request).await?;
 
     // The negotiated source wins over the one on the item: negotiation adds the
     // transcode URL and the play session id, and the item's own list was fetched
     // for a grid render long before this click.
-    let source: MediaSource = info
-        .media_sources
-        .first()
+    let source: MediaSource = media_source_id
+        .and_then(|id| info.media_sources.iter().find(|source| source.id == id))
+        .or_else(|| info.media_sources.first())
         .cloned()
         .or_else(|| {
             item.media_sources
                 .as_ref()
-                .and_then(|sources| sources.first())
+                .and_then(|sources| {
+                    media_source_id
+                        .and_then(|id| sources.iter().find(|source| source.id == id))
+                        .or_else(|| sources.first())
+                })
                 .cloned()
         })
         .ok_or_else(|| {
             tsukimi_core::error::Error::Other("the server offered no playable source".into())
         })?;
 
+    let subtitle_url = match subtitle_stream_index {
+        Some(index) => client.subtitle_url(&source, index)?,
+        None => None,
+    };
     let stream = client.stream_url(&source, info.play_session_id.as_deref())?;
     let back = tsukimi_core::client::playback_state(
         item,
@@ -147,12 +199,32 @@ pub async fn negotiate(
     );
     let back = back.at_seconds(start_seconds);
 
+    let (playlist, playlist_index) = queued_playlist(playlist, &item.id);
     Ok(PlayRequest {
         item: item.clone(),
         url: stream.url,
         back,
         start_seconds,
+        playlist,
+        playlist_index,
+        client: retained_client,
+        subtitle_stream_index,
+        subtitle_url,
     })
+}
+
+/// The queue to hand the player, with the index of `item` in it.
+///
+/// A queue that does not contain `item` cannot be indexed: starting at 0 would
+/// silently jump to the first entry, which is another season's episode when a
+/// series page's next-up answer belongs to a season the page is not showing. An
+/// empty queue is the honest answer, and the player then treats the item as a
+/// standalone title.
+fn queued_playlist(playlist: Vec<MediaItem>, item_id: &str) -> (Vec<MediaItem>, usize) {
+    match playlist.iter().position(|entry| entry.id == item_id) {
+        Some(index) => (playlist, index),
+        None => (Vec::new(), 0),
+    }
 }
 
 #[cfg(test)]
@@ -176,9 +248,77 @@ mod tests {
             url: "http://example.invalid/stream".into(),
             back: Back::default(),
             start_seconds: 12.0,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            client: None,
+            subtitle_stream_index: None,
+            subtitle_url: None,
         };
         assert!(play(request));
         assert!(CALLED.load(Ordering::SeqCst));
         assert!(has_handler());
+    }
+
+    #[test]
+    fn a_queue_without_the_item_is_dropped_rather_than_started_at_zero() {
+        let episodes = vec![
+            MediaItem {
+                id: "episode-1".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                id: "episode-2".into(),
+                ..Default::default()
+            },
+        ];
+        let (queue, index) = queued_playlist(episodes.clone(), "episode-2");
+        assert_eq!(queue.len(), 2);
+        assert_eq!(index, 1);
+
+        // A next-up episode from another season: this season's queue does not
+        // contain it, so it must not be paired with index 0.
+        let (queue, index) = queued_playlist(episodes, "episode-9");
+        assert!(queue.is_empty(), "an unindexable queue is dropped");
+        assert_eq!(index, 0);
+
+        let (queue, index) = queued_playlist(Vec::new(), "episode-1");
+        assert!(queue.is_empty());
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn playlist_and_subtitle_survive_the_dispatch_handoff() {
+        let _guard = install_guard();
+        let (tx, rx) = std::sync::mpsc::channel();
+        set_handler(move |request| tx.send(request).unwrap());
+        let episodes = vec![
+            MediaItem {
+                id: "episode-1".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                id: "episode-2".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(play(PlayRequest {
+            item: episodes[1].clone(),
+            url: "http://example.invalid/2".into(),
+            back: Back::default(),
+            start_seconds: 0.0,
+            playlist: episodes,
+            playlist_index: 1,
+            client: None,
+            subtitle_stream_index: Some(7),
+            subtitle_url: Some("http://example.invalid/sub.srt".into()),
+        }));
+        let received = rx.recv().unwrap();
+        assert_eq!(received.playlist.len(), 2);
+        assert_eq!(received.playlist[received.playlist_index].id, "episode-2");
+        assert_eq!(received.subtitle_stream_index, Some(7));
+        assert_eq!(
+            received.subtitle_url.as_deref(),
+            Some("http://example.invalid/sub.srt")
+        );
     }
 }

@@ -64,6 +64,9 @@ actions!(
         Cut,
         Copy,
         Submit,
+        FocusNext,
+        FocusPrevious,
+        Cancel,
     ]
 );
 
@@ -74,6 +77,10 @@ pub struct Submitted(pub String);
 /// Emitted on every content change, so a debounce can hang off it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changed(pub String);
+
+/// Emitted when escape is pressed while this field owns focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
 
 /// A one-line text field.
 pub struct TextInput {
@@ -87,12 +94,25 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     theme: Theme,
+    /// Whether the field draws its own box (fill, border, padding).
+    ///
+    /// The server form puts its fields inside 48 px list rows, where a second
+    /// border would double the hairline the row already draws; `false` makes the
+    /// field a bare editing surface that fills the row instead.
+    chrome: bool,
+    /// The field's height in pixels. 32 is the standalone field; the row form
+    /// asks for the row's usable interior.
+    height: f32,
+    /// Whether the text is drawn as a bullet mask (a password field).
+    secret: bool,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl TextInput {
     pub fn new(theme: Theme, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let theme_watch = Theme::observe(cx, |view, theme| view.theme = *theme);
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -102,12 +122,68 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             theme,
+            chrome: true,
+            height: FIELD_HEIGHT,
+            secret: false,
+            _theme_watch: Some(theme_watch),
         }
+    }
+
+    /// A field with no box of its own, for use inside a row that draws one.
+    pub fn without_chrome(mut self) -> Self {
+        self.chrome = false;
+        self
+    }
+
+    /// Sizes the editing surface, so a field can fill a taller row.
+    pub fn with_height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Masks the text as bullets, for a password field.
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    pub fn set_secret(&mut self, secret: bool, cx: &mut Context<Self>) {
+        if self.secret == secret {
+            return;
+        }
+        self.secret = secret;
+        cx.notify();
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.secret
     }
 
     /// The current text.
     pub fn text(&self) -> String {
         self.content.to_string()
+    }
+
+    /// The string that is actually shaped and painted.
+    ///
+    /// A masked field substitutes every character with a bullet of the *same
+    /// UTF-8 length*, so byte indices stay valid: the caret, the selection and
+    /// every offset the input handler reports are indices into `content`, and a
+    /// mask of a different length would put the caret in the wrong place.
+    fn display_content(&self) -> SharedString {
+        if !self.secret {
+            return self.content.clone();
+        }
+        let mut masked = String::with_capacity(self.content.len());
+        for character in self.content.chars() {
+            masked.push(match character.len_utf8() {
+                1 => '*',
+                2 => '®',
+                3 => '•',
+                _ => '𑍈',
+            });
+        }
+        masked.into()
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -208,9 +284,30 @@ impl TextInput {
         cx.emit(Submitted(self.text()));
     }
 
+    fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn focus_previous(&mut self, _: &FocusPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        // Escape belongs to the focused editor first. In particular, settings
+        // uses it to leave search mode and the server dialog uses it to cancel;
+        // letting the action continue to the modal shell would close the whole
+        // dialog as well.
+        cx.emit(Cancelled);
+        cx.stop_propagation();
+    }
+
     fn on_mouse_down(
         &mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        // `track_focus` only associates the element with this handle; it does
+        // not focus it. Explicitly focus before registering keyboard input so
+        // fields inside a focus-trapping modal receive ordinary text and IME.
+        self.focus_handle.focus(window, cx);
         self.is_selecting = true;
         window.request_virtual_keyboard();
         let offset = self.index_for_mouse_position(event.position);
@@ -440,7 +537,7 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_content() {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
@@ -461,7 +558,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_content() {
             return None;
         }
         Some(self.offset_to_utf16(last_layout.closest_index_for_x(line_point.x)))
@@ -506,14 +603,23 @@ impl Element for TextElement {
         window: &mut Window, cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
+        let content = input.display_content();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
         let placeholder_colour = input.theme.text_muted.opacity(0.7);
+        let floating_label =
+            !input.chrome && (input.focus_handle.is_focused(window) || !input.content.is_empty());
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), placeholder_colour)
+            (
+                if floating_label {
+                    SharedString::default()
+                } else {
+                    input.placeholder.clone()
+                },
+                placeholder_colour,
+            )
         } else {
             (content, style.color)
         };
@@ -641,10 +747,19 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe(cx, |view, theme| view.theme = *theme));
+        }
         let theme = self.theme;
+        let chrome = self.chrome;
+        let height = self.height;
+        let floating_label =
+            !chrome && (self.focus_handle.is_focused(window) || !self.content.is_empty());
         div()
+            .relative()
             .flex()
+            .items_center()
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -661,19 +776,36 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_previous))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(32.0))
-            .px_2()
-            .rounded_md()
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border)
+            .h(px(height))
+            .when(chrome, |field| {
+                field
+                    .px_2()
+                    .rounded_md()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+            })
             .text_color(theme.text)
             .text_sm()
+            .when(floating_label, |field| {
+                field.pt(px(12.0)).child(
+                    div()
+                        .absolute()
+                        .top(px(3.0))
+                        .left_0()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_muted)
+                        .child(self.placeholder.clone()),
+                )
+            })
             .child(TextElement { input: cx.entity() })
     }
 }
@@ -686,6 +818,7 @@ impl Focusable for TextInput {
 
 impl gpui::EventEmitter<Submitted> for TextInput {}
 impl gpui::EventEmitter<Changed> for TextInput {}
+impl gpui::EventEmitter<Cancelled> for TextInput {}
 
 /// Binds the keys the field listens for. Called by whoever mounts one.
 pub fn bind_keys(cx: &mut App) {
@@ -703,6 +836,9 @@ pub fn bind_keys(cx: &mut App) {
         gpui::KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
         gpui::KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
         gpui::KeyBinding::new("enter", Submit, Some("TextInput")),
+        gpui::KeyBinding::new("tab", FocusNext, Some("TextInput")),
+        gpui::KeyBinding::new("shift-tab", FocusPrevious, Some("TextInput")),
+        gpui::KeyBinding::new("escape", Cancel, Some("TextInput")),
     ]);
 }
 

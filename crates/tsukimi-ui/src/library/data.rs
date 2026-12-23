@@ -18,13 +18,18 @@ use tsukimi_core::{
         runtime,
     },
     error::Error,
-    models::Account,
+    models::{
+        Account,
+        View,
+    },
     settings::SettingsHandle,
 };
 use tsukimi_platform::i18n::{
     t,
     t_fmt,
 };
+
+use super::cache::LibraryCache;
 
 /// How long to wait before retrying a failed library listing in the sidebar.
 ///
@@ -33,6 +38,39 @@ use tsukimi_platform::i18n::{
 /// that a dead server costs almost nothing, short enough that a laptop coming
 /// back from suspend recovers on its own.
 pub const LIBRARY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How young a library listing must be for a forced refresh to reuse it.
+///
+/// Only long enough to collapse two callers that started on the same frame
+/// (the shell's shortcuts and Home) into one request; a real refresh after the
+/// screen's own interval is older than this.
+const LIBRARIES_REUSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Backoff for a screen whose `render` calls `load`.
+///
+/// `render` runs every frame, so re-arming a failed request immediately turns
+/// one failure into one request per frame — the retry storm this type exists to
+/// prevent. Screens arm it on failure and clear it when the user asks for a
+/// retry, which is also the only path that is allowed to bypass the delay.
+#[derive(Debug, Default)]
+pub struct RetryGate {
+    retry_at: Option<std::time::Instant>,
+}
+
+impl RetryGate {
+    pub fn blocked(&self) -> bool {
+        self.retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+    }
+
+    pub fn arm(&mut self) {
+        self.retry_at = Some(std::time::Instant::now() + LIBRARY_RETRY_INTERVAL);
+    }
+
+    pub fn clear(&mut self) {
+        self.retry_at = None;
+    }
+}
 
 /// A remote request's progress, as a screen needs to render it.
 ///
@@ -117,6 +155,9 @@ struct SessionInner {
     /// The signed-in user's display name, for the sidebar footer.
     user_name: RwLock<String>,
     server_name: RwLock<String>,
+    /// Browsing data for a back-navigation without a refetch. Cleared whenever
+    /// the active account or server changes; see [`LibraryCache`].
+    cache: Arc<LibraryCache>,
 }
 
 impl std::fmt::Debug for Session {
@@ -134,10 +175,19 @@ impl std::fmt::Debug for Session {
 impl Session {
     /// Builds a session, reading any persisted accounts out of the settings.
     pub fn new(settings: Option<SettingsHandle>) -> Self {
-        let accounts = settings
+        let snapshot = settings.as_ref().map(SettingsHandle::settings);
+        let accounts = snapshot
             .as_ref()
-            .map(|handle| accounts_from_settings(&handle.settings().account.accounts))
+            .map(|stored| accounts_from_settings(&stored.account.accounts))
             .unwrap_or_default();
+        let preferred = snapshot
+            .filter(|stored| stored.network.auto_select_server)
+            .and_then(|stored| {
+                accounts
+                    .iter()
+                    .find(|account| account.server_name == stored.network.preferred_server)
+                    .cloned()
+            });
 
         let session = Self {
             inner: Arc::new(SessionInner {
@@ -146,13 +196,16 @@ impl Session {
                 settings,
                 user_name: RwLock::new(String::new()),
                 server_name: RwLock::new(String::new()),
+                cache: Arc::new(LibraryCache::default()),
             }),
         };
 
-        // Reconnect the most recently used account so the app opens on the
-        // library instead of the server list. Failures are silent here: the
-        // session simply stays signed out and the shell routes to the list.
-        if let Some(account) = session.accounts().first().cloned() {
+        // Reconnect the preferred server, but only when the user asked for
+        // automatic sign-in. The GTK build opened the server list otherwise,
+        // even with saved accounts, and the port has to keep that behaviour:
+        // auto-connecting to the first account on disk signs a user in to a
+        // server they did not choose.
+        if let Some(account) = preferred {
             session.use_account(&account);
         }
 
@@ -168,6 +221,7 @@ impl Session {
                 settings: None,
                 user_name: RwLock::new(String::new()),
                 server_name: RwLock::new(String::new()),
+                cache: Arc::new(LibraryCache::default()),
             }),
         }
     }
@@ -224,10 +278,95 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The session-wide browsing cache.
+    ///
+    /// Shared by every screen through the cloned [`Session`], so a detail page
+    /// opened from Home and the Home page behind it see the same shelves.
+    pub fn cache(&self) -> &LibraryCache {
+        &self.inner.cache
+    }
+
+    /// A handle that can outlive the borrow a request closure holds.
+    pub fn cache_handle(&self) -> Arc<LibraryCache> {
+        Arc::clone(&self.inner.cache)
+    }
+
+    /// The server's library list, shared through the cache.
+    ///
+    /// Both the shell (for its shortcuts) and Home (for its cards) need this
+    /// list. The cache means a return to Home does not ask again, and the
+    /// single-flight lock means the first frame of a session does not ask
+    /// twice. `force` skips the pre-lock read for a background refresh; a
+    /// listing another caller fetched while we waited for the lock is still
+    /// reused.
+    ///
+    /// `Ok(None)` means the answer belongs to an account that is no longer
+    /// active — the cache epoch changed, or the session was given a different
+    /// client — so it must not be shown or stored. The check is made after
+    /// *every* await, including the lock: this future may be created before an
+    /// account switch and only polled afterwards, in which case the epoch it
+    /// started with is already the old one and its client is already replaced.
+    pub async fn libraries(
+        &self, client: Arc<JellyfinClient>, force: bool,
+    ) -> Result<Option<Arc<Vec<View>>>, String> {
+        let cache = self.cache_handle();
+        let start_epoch = cache.epoch();
+        if !force && let Some(libraries) = cache.libraries() {
+            return Ok(Some(libraries));
+        }
+
+        let _flight = cache.lock_libraries().await;
+        // The account can change while this future waits for the lock, before
+        // it is ever polled. Re-read the state the answer must belong to.
+        let epoch = cache.epoch();
+        if epoch != start_epoch || !self.is_current(&client) {
+            return Ok(None);
+        }
+        if !force && let Some(libraries) = cache.libraries() {
+            return Ok(Some(libraries));
+        }
+        // A forced refresh may have been waiting behind another caller's fetch.
+        // Reusing a listing that is only a moment old avoids the duplicate
+        // request without hiding genuinely stale data.
+        if force
+            && cache
+                .libraries_age()
+                .is_some_and(|age| age < LIBRARIES_REUSE_WINDOW)
+            && let Some(libraries) = cache.libraries()
+        {
+            return Ok(Some(libraries));
+        }
+
+        let fetch = Arc::clone(&client);
+        let fetched = request(async move { fetch.views().await }).await;
+        // The request is where the user has time to switch account. Drop both
+        // the answer and the error of a session that is no longer active: the
+        // new account must neither see the previous user's libraries nor be
+        // told about a failure that belongs to a server it did not choose.
+        if cache.epoch() != epoch || !self.is_current(&client) {
+            return Ok(None);
+        }
+        let libraries: Arc<Vec<View>> = Arc::new(fetched?);
+        cache.put_libraries(Arc::clone(&libraries));
+        Ok(Some(libraries))
+    }
+
+    /// Whether `client` is still the one this session would hand out.
+    ///
+    /// Pointer equality is the contract: [`Session::save_account`] and
+    /// [`Session::sign_out`] replace the client rather than mutating it, so a
+    /// task holding the old `Arc` can tell that its answer is stale even when
+    /// the cache epoch is somehow unchanged.
+    fn is_current(&self, client: &Arc<JellyfinClient>) -> bool {
+        self.client()
+            .is_some_and(|current| Arc::ptr_eq(&current, client))
+    }
+
     /// Makes `account` active and records it as the newest entry.
     ///
     /// The account list is ordered most-recent-first so a restart reconnects the
-    /// account the user last used.
+    /// account the user last used, and the server is recorded as the preferred
+    /// one for [`Session::new`]'s automatic sign-in.
     pub fn use_account(&self, account: &Account) {
         let client = match JellyfinClient::from_account(account) {
             Ok(client) => client,
@@ -237,45 +376,59 @@ impl Session {
             }
         };
 
-        if let Ok(mut active) = self.inner.client.write() {
-            *active = Some(Arc::new(client));
-        }
-        if let Ok(mut name) = self.inner.user_name.write() {
-            *name = account.username.clone();
-        }
-        if let Ok(mut name) = self.inner.server_name.write() {
-            *name = account.server_name.clone();
-        }
+        self.save_account(account.clone(), None, true, Some(client));
+    }
 
+    pub fn signed_in(&self, client: JellyfinClient, username: &str, server_name: &str) {
+        self.save_account(
+            client.account(username, server_name),
+            None,
+            true,
+            Some(client),
+        );
+    }
+
+    /// Atomically replaces an edited account (or inserts a new one), preserving
+    /// GTK's most-recent-first order. Unlike `signed_in`/`sign_out`, this cannot
+    /// briefly disturb an unrelated active session.
+    pub fn save_account(
+        &self, account: Account, previous: Option<&Account>, activate: bool,
+        client: Option<JellyfinClient>,
+    ) {
         if let Ok(mut accounts) = self.inner.accounts.write() {
+            if let Some(previous) = previous {
+                accounts.retain(|existing| {
+                    existing.server_url != previous.server_url
+                        || existing.user_id != previous.user_id
+                });
+            }
             accounts.retain(|existing| {
                 existing.server_url != account.server_url || existing.user_id != account.user_id
             });
             accounts.insert(0, account.clone());
         }
-
-        self.persist_accounts();
-    }
-
-    /// Installs a freshly authenticated client and stores its account.
-    pub fn signed_in(&self, client: JellyfinClient, username: &str, server_name: &str) {
-        let account = client.account(username, server_name);
-        if let Ok(mut user_name) = self.inner.user_name.write() {
-            *user_name = username.to_string();
+        if activate {
+            if let Some(client) = client.or_else(|| JellyfinClient::from_account(&account).ok()) {
+                if let Ok(mut active) = self.inner.client.write() {
+                    *active = Some(Arc::new(client));
+                }
+                if let Ok(mut name) = self.inner.user_name.write() {
+                    *name = account.username.clone();
+                }
+                if let Ok(mut name) = self.inner.server_name.write() {
+                    *name = account.server_name.clone();
+                }
+                // The account (and usually the server) changed. Cached shelves
+                // belong to the previous user and must not be shown for even one
+                // frame.
+                self.inner.cache.clear();
+            }
         }
-        if let Ok(mut name) = self.inner.server_name.write() {
-            *name = server_name.to_string();
-        }
-        if let Ok(mut active) = self.inner.client.write() {
-            *active = Some(Arc::new(client));
-        }
-        if let Ok(mut accounts) = self.inner.accounts.write() {
-            accounts.retain(|existing| {
-                existing.server_url != account.server_url || existing.user_id != account.user_id
-            });
-            accounts.insert(0, account);
-        }
-        self.persist_accounts();
+        self.persist_accounts(if activate {
+            Some(&account.server_name)
+        } else {
+            None
+        });
     }
 
     /// Drops the session, keeping the account on disk so it can be re-selected.
@@ -289,6 +442,7 @@ impl Session {
         if let Ok(mut name) = self.inner.server_name.write() {
             name.clear();
         }
+        self.inner.cache.clear();
     }
 
     /// Removes an account and signs out if it was the active one.
@@ -304,7 +458,7 @@ impl Session {
         if was_active {
             self.sign_out();
         }
-        self.persist_accounts();
+        self.persist_accounts(None);
     }
 
     /// Writes the account list back to the settings document.
@@ -312,7 +466,7 @@ impl Session {
     /// `Settings.account.accounts` is a raw JSON string by design (see the
     /// settings schema): the on-disk shape predates the typed `Account`, so this
     /// is the one place that converts between them.
-    fn persist_accounts(&self) {
+    fn persist_accounts(&self, preferred: Option<&str>) {
         let Some(settings) = &self.inner.settings else {
             return;
         };
@@ -323,7 +477,12 @@ impl Session {
                 return;
             }
         };
-        settings.update(|settings| settings.account.accounts = encoded);
+        settings.update(|settings| {
+            settings.account.accounts = encoded;
+            if let Some(name) = preferred {
+                settings.network.preferred_server = name.to_owned();
+            }
+        });
 
         let settings = settings.clone();
         runtime::spawn_detached(async move {
@@ -346,10 +505,8 @@ fn accounts_to_settings(accounts: &[Account]) -> serde_json::Result<String> {
 
 /// Decodes the settings' account blob, tolerating any shape it cannot read.
 ///
-/// A user upgrading from the GTK build has the old `servername`/`server`/`port`
-/// objects on disk. Those are not `Account`s, and failing here would drop the
-/// whole list; instead the entries that do not decode are skipped and the user
-/// signs in once more.
+/// Account accepts both the GTK and GPUI formats. Invalid entries must not
+/// prevent the remaining accounts from appearing in the server picker.
 fn accounts_from_settings(raw: &str) -> Vec<Account> {
     let value: serde_json::Value = match serde_json::from_str(raw) {
         Ok(value) => value,
@@ -413,6 +570,32 @@ mod tests {
             access_token: "token2".into(),
             server_type: Some(ServerType::Emby),
         }
+    }
+
+    #[test]
+    fn editing_an_inactive_server_does_not_replace_the_active_session() {
+        let session = Session::detached();
+        let active = jellyfin_account();
+        session.use_account(&active);
+        let old = emby_account();
+        session.save_account(old.clone(), None, false, None);
+        let mut edited = old.clone();
+        edited.server_url = "https://example.test/emby/".into();
+        session.save_account(edited.clone(), Some(&old), false, None);
+        assert_eq!(session.server_name(), active.server_name);
+        assert_eq!(session.accounts(), vec![edited, active]);
+    }
+
+    #[test]
+    fn renaming_an_active_server_keeps_the_session_in_sync() {
+        let session = Session::detached();
+        let old = jellyfin_account();
+        session.use_account(&old);
+        let mut renamed = old.clone();
+        renamed.server_name = "Renamed".into();
+        session.save_account(renamed.clone(), Some(&old), true, None);
+        assert_eq!(session.server_name(), "Renamed");
+        assert_eq!(session.accounts(), vec![renamed]);
     }
 
     #[test]
@@ -485,5 +668,302 @@ mod tests {
         assert_eq!(Load::Ready(1).reloaded(), Load::Ready(1));
         assert_eq!(Load::<i32>::Idle.reloaded(), Load::Loading);
         assert_eq!(Load::<i32>::Failed("x".into()).reloaded(), Load::Loading);
+    }
+
+    /// Switching account must clear the browsing cache; showing one user's
+    /// shelves on another user's Home would be a privacy bug, not just stale UI.
+    #[test]
+    fn activating_an_account_clears_the_browsing_cache() {
+        let session = Session::detached();
+        let account = jellyfin_account();
+        session.use_account(&account);
+        session.cache().put_items(
+            crate::library::cache::ShelfKey::Resume,
+            std::sync::Arc::from(vec![tsukimi_core::models::MediaItem {
+                id: "secret".into(),
+                ..Default::default()
+            }]),
+        );
+        assert!(!session.cache().is_empty());
+
+        session.use_account(&emby_account());
+        assert!(
+            session.cache().is_empty(),
+            "a new account must not see the previous one's cached shelves"
+        );
+    }
+
+    #[test]
+    fn signing_out_clears_the_browsing_cache() {
+        let session = Session::detached();
+        session.use_account(&jellyfin_account());
+        session
+            .cache()
+            .put_item(std::sync::Arc::new(tsukimi_core::models::MediaItem {
+                id: "movie".into(),
+                ..Default::default()
+            }));
+        session.sign_out();
+        assert!(session.cache().is_empty());
+    }
+
+    /// A listing future may be created before an account switch and only polled
+    /// afterwards. Reading the epoch at start was not enough: the captured
+    /// client still answered for the old account, and that list was written into
+    /// the new account's cache. The answer must be refused and the cache left
+    /// empty.
+    #[test]
+    fn a_listing_created_before_an_account_switch_is_refused() {
+        let server = super::test_support::FakeServer::home();
+        let session = server.session();
+        let old_client = session.client().expect("the fake account signs in");
+
+        // Not polled yet: the window the bug lived in.
+        let pending = session.libraries(Arc::clone(&old_client), false);
+        session.use_account(&server.account("u2"));
+        let new_client = session.client().expect("the new account signs in");
+        assert!(
+            !Arc::ptr_eq(&old_client, &new_client),
+            "the account switch replaces the client"
+        );
+
+        let result = runtime::block_on(pending).expect("a stale answer is not an error");
+        assert!(
+            result.is_none(),
+            "the previous account's listing must be refused"
+        );
+        assert!(
+            session.cache().libraries().is_none(),
+            "the previous account's list must not reach the new cache"
+        );
+
+        // And the new account can still list its own libraries.
+        let fresh = runtime::block_on(session.libraries(new_client, false))
+            .expect("the new listing succeeds")
+            .expect("the epoch did not change");
+        assert_eq!(fresh.len(), 1);
+        assert!(session.cache().libraries().is_some());
+    }
+}
+
+#[cfg(test)]
+mod retry_gate_tests {
+    use super::RetryGate;
+
+    /// The regression guard for the render loop: after a failure the next
+    /// repaint must not immediately issue the same request again.
+    #[test]
+    fn an_armed_gate_blocks_the_next_render_attempt() {
+        let mut gate = RetryGate::default();
+        assert!(!gate.blocked(), "a screen must be able to load once");
+        gate.arm();
+        assert!(gate.blocked(), "a failure must back off the next render");
+        assert!(gate.blocked(), "and every render until the delay passes");
+        gate.clear();
+        assert!(!gate.blocked(), "an explicit Retry bypasses the delay");
+    }
+
+    /// A deadline in the past is not a block; this is what lets a screen
+    /// recover on its own once the interval has elapsed.
+    #[test]
+    fn the_gate_opens_after_the_deadline() {
+        let gate = RetryGate {
+            retry_at: Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
+        };
+        assert!(!gate.blocked());
+    }
+}
+
+/// A real HTTP stand-in for tests.
+///
+/// The cache bug these tests cover only appeared when the network answer was
+/// written to the session cache; filling the cache by hand (the old tests) could
+/// not catch it. Serving canned Jellyfin JSON from a loopback port exercises the
+/// same `Views`/`Items` calls the app makes, including request counting, so a
+/// duplicate request or a missing `put_libraries` fails the test.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        io::{
+            Read,
+            Write,
+        },
+        net::{
+            TcpListener,
+            TcpStream,
+        },
+        sync::{
+            Arc,
+            Mutex,
+            atomic::{
+                AtomicBool,
+                Ordering,
+            },
+        },
+        time::Duration,
+    };
+
+    use super::Session;
+    use tsukimi_core::models::{
+        Account,
+        ServerType,
+    };
+
+    #[derive(Clone)]
+    struct Route {
+        needle: &'static str,
+        status: u16,
+        body: String,
+    }
+
+    /// A loopback Jellyfin that answers from a table of path fragments.
+    pub(crate) struct FakeServer {
+        base: String,
+        hits: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl FakeServer {
+        /// Starts a server; the first route whose fragment appears in the
+        /// request path answers it, and an unmatched path is a 404.
+        pub(crate) fn start(routes: Vec<(&'static str, u16, &str)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+            let base = format!("http://{}", listener.local_addr().expect("local address"));
+            listener
+                .set_nonblocking(true)
+                .expect("a non-blocking listener");
+            let routes: Vec<Route> = routes
+                .into_iter()
+                .map(|(needle, status, body)| Route {
+                    needle,
+                    status,
+                    body: body.to_owned(),
+                })
+                .collect();
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_hits = Arc::clone(&hits);
+            let thread_stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let routes = routes.clone();
+                            let hits = Arc::clone(&thread_hits);
+                            std::thread::spawn(move || serve(stream, &routes, &hits));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { base, hits, stop }
+        }
+
+        /// The usual Home answer: one Movies library, one resume row and one
+        /// Latest row.
+        pub(crate) fn home() -> Self {
+            Self::start(vec![
+                (
+                    "/Views",
+                    200,
+                    r#"{"Items":[{"Name":"Movies","Id":"lib-1","CollectionType":"movies"}],"TotalRecordCount":1}"#,
+                ),
+                (
+                    "Items/Resume",
+                    200,
+                    r#"{"Items":[{"Id":"resume-1","Name":"Half Watched","Type":"Movie"}],"TotalRecordCount":1}"#,
+                ),
+                (
+                    "Shows/NextUp",
+                    200,
+                    r#"{"Items":[{"Id":"next-1","Name":"Next Episode","Type":"Episode"}],"TotalRecordCount":1}"#,
+                ),
+                (
+                    "Items/Latest",
+                    200,
+                    r#"[{"Id":"latest-1","Name":"Newest","Type":"Movie"}]"#,
+                ),
+            ])
+        }
+
+        pub(crate) fn account(&self, user_id: &str) -> Account {
+            Account {
+                server_url: format!("{}/", self.base),
+                server_name: "Fake".into(),
+                user_id: user_id.into(),
+                username: "li".into(),
+                access_token: format!("token-{user_id}"),
+                server_type: Some(ServerType::Jellyfin),
+            }
+        }
+
+        pub(crate) fn session(&self) -> Session {
+            let session = Session::detached();
+            session.use_account(&self.account("u1"));
+            session
+        }
+
+        /// Every request path the server saw, in arrival order.
+        pub(crate) fn hits(&self) -> Vec<String> {
+            self.hits
+                .lock()
+                .map(|hits| hits.clone())
+                .unwrap_or_default()
+        }
+
+        pub(crate) fn count(&self, needle: &str) -> usize {
+            self.hits()
+                .iter()
+                .filter(|path| path.contains(needle))
+                .count()
+        }
+    }
+
+    impl Drop for FakeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn serve(mut stream: TcpStream, routes: &[Route], hits: &Mutex<Vec<String>>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+                Err(_) => return,
+            }
+        }
+        let request = String::from_utf8_lossy(&request);
+        let path = request
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_owned();
+        if let Ok(mut hits) = hits.lock() {
+            hits.push(path.clone());
+        }
+
+        let route = routes.iter().find(|route| path.contains(route.needle));
+        let (status, body) = match route {
+            Some(route) => (route.status, route.body.as_str()),
+            None => (404, "{}"),
+        };
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
     }
 }

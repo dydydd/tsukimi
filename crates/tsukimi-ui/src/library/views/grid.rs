@@ -2,17 +2,20 @@
 //! and tracks.
 //!
 //! Ported from `widgets/single_grid.rs` plus `lazy_diff_view`. That pair existed
-//! to keep GTK from laying out thousands of widgets; `uniform_list` renders only
-//! the visible range and measures the first item once, so the whole viewport
+//! to keep GTK from laying out thousands of widgets; [`virtual_rows`] builds only
+//! the rows it paints, at the height the caller declares, so the whole viewport
 //! machinery collapses into "how many columns fit".
 //!
-//! `uniform_list` is strictly one-dimensional, so the grid is flattened: item
-//! `i` lives in row `i / columns`, column `i % columns`. The row height is thus
-//! fixed by the card size, which is why every card in a grid is a portrait — a
-//! mixed-shape grid cannot have a uniform row height.
+//! The grid is strictly one-dimensional, so it is flattened: item `i` lives in
+//! row `i / columns`, column `i % columns`. The row height is thus fixed by the
+//! card size, which is why every card in a grid is a portrait — a mixed-shape
+//! grid cannot have a uniform row height.
+
+pub(super) mod virtual_rows;
 
 use gpui::{
     Context,
+    FontWeight,
     IntoElement,
     Render,
     UniformListScrollHandle,
@@ -20,7 +23,6 @@ use gpui::{
     div,
     prelude::*,
     px,
-    uniform_list,
 };
 use tsukimi_core::{
     client::query::{
@@ -28,8 +30,12 @@ use tsukimi_core::{
         ItemQuery,
         SortOrder,
     },
-    models::MediaItem,
+    models::{
+        List,
+        MediaItem,
+    },
 };
+use virtual_rows::virtual_rows;
 
 use super::super::{
     data::{
@@ -42,7 +48,16 @@ use super::super::{
         CardShape,
     },
 };
-use crate::theme::Theme;
+use crate::theme::{
+    PAGE_GUTTER,
+    RADIUS_DIALOG,
+    SPACE_3,
+    SPACE_4,
+    SPACE_6,
+    SPACE_8,
+    Theme,
+    poster_column_cap,
+};
 use tsukimi_platform::i18n::{
     t,
     t_fmt,
@@ -50,14 +65,52 @@ use tsukimi_platform::i18n::{
 };
 
 /// Minimum card width; more columns are added as the window widens.
-const MIN_CARD_WIDTH: f32 = 140.0;
+///
+/// 180 px rather than the legacy 140: at 140 a 1080p window shows nine posters
+/// per row, which is a contact sheet rather than a library.
+pub(crate) const MIN_CARD_WIDTH: f32 = 180.0;
 /// Gap between cards, horizontally and vertically.
-const GAP: f32 = 12.0;
+pub(crate) const GAP: f32 = 20.0;
 /// Height of a row in the list mode.
 const ROW_HEIGHT: f32 = 64.0;
 /// Page size for the infinite scroll. Larger than the legacy 100 because the
 /// request is cheap next to a repaint.
 const PAGE_SIZE: u32 = 120;
+// GTK opens the entire Next Up list as a single request.
+const NEXT_UP_LIMIT: u32 = 100;
+
+/// Number of poster columns that fit `available_width`.
+///
+/// The minimum width decides how many can fit; the theme's cap stops a wide
+/// window from turning into a contact sheet, and a narrow one from scaling
+/// posters below their minimum.
+pub(crate) fn grid_columns(available_width: f32) -> usize {
+    if !available_width.is_finite() || available_width <= 0.0 {
+        return 1;
+    }
+    (((available_width + GAP) / (MIN_CARD_WIDTH + GAP)).floor() as usize)
+        .max(1)
+        .min(poster_column_cap(available_width))
+}
+
+/// Width of each column after the gaps are removed.
+pub(crate) fn grid_card_width(available_width: f32, columns: usize) -> f32 {
+    if !available_width.is_finite() || available_width <= 0.0 || columns == 0 {
+        return MIN_CARD_WIDTH;
+    }
+    ((available_width - GAP * (columns.saturating_sub(1)) as f32) / columns as f32).max(80.0)
+}
+
+/// The cell height the virtualised grid must reserve.
+///
+/// It is the card's own height plus the row gap; the caption's fixed height is
+/// owned by `widgets`, so search and the library cannot drift apart.
+pub(crate) fn grid_row_height(card_width: f32) -> f32 {
+    if !card_width.is_finite() || card_width <= 0.0 {
+        return widgets::portrait_card_height(MIN_CARD_WIDTH) + GAP;
+    }
+    widgets::portrait_card_height(card_width) + GAP
+}
 
 /// How the library is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +128,7 @@ pub enum ListKind {
     /// Resume, which the server orders itself and cannot be filtered.
     Resume,
     /// Next up, likewise server-ordered.
-    NextUp,
+    NextUp { merged: bool },
     /// Favourites.
     Favourites,
 }
@@ -88,8 +141,8 @@ impl ListKind {
     /// include the library view itself.
     fn item_types(self) -> Option<&'static str> {
         match self {
-            ListKind::Resume | ListKind::NextUp => None,
-            ListKind::Favourites => Some("Movie,Series,BoxSet,MusicAlbum,Audio,Video,Person"),
+            ListKind::Resume | ListKind::NextUp { .. } => None,
+            ListKind::Favourites => Some("Movie,Series,Episode,BoxSet,MusicAlbum,Person,TvChannel"),
             ListKind::All => None,
         }
     }
@@ -105,7 +158,6 @@ pub struct LibraryView {
     session: Session,
     parent_id: String,
     title: String,
-    collection: Option<String>,
     kind: ListKind,
     layout: LayoutMode,
     /// Sort key as the server spells it. The default matches the legacy
@@ -115,15 +167,23 @@ pub struct LibraryView {
     filters: Filters,
     /// True while the filter popover is open.
     filters_open: bool,
+    /// When set, the favourites page is the paginated grid for one category.
+    /// The shelf view deliberately has no synthetic "all favourites" request:
+    /// GTK fetched each HortuScrolled independently.
+    favourite_type: Option<&'static str>,
     items: Load<Vec<MediaItem>>,
     /// Total the server reported, which drives whether infinite scroll continues.
     total: u32,
     /// Set while another page is in flight, so the scroll handler cannot queue
     /// the same page twice.
     loading_more: bool,
+    /// A failed page is not retried from every subsequent render (which would
+    /// become an infinite request loop); an explicit reload clears it.
+    load_more_failed: bool,
     scroll: UniformListScrollHandle,
     /// Distinct values available for the filter panel, fetched on first open.
     filter_options: Load<Vec<FilterGroup>>,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 /// One group of filter values the server offers.
@@ -138,7 +198,7 @@ pub struct FilterGroup {
 
 impl LibraryView {
     pub fn new(
-        nav: Nav, parent_id: String, title: String, collection: Option<String>, kind: ListKind,
+        nav: Nav, parent_id: String, title: String, _collection: Option<String>, kind: ListKind,
     ) -> Self {
         let session = nav.session().clone();
         Self {
@@ -146,18 +206,20 @@ impl LibraryView {
             session,
             parent_id,
             title,
-            collection,
             kind,
             layout: LayoutMode::Grid,
             sort_by: "ProductionYear,PremiereDate,SortName",
             sort_order: SortOrder::Descending,
             filters: Filters::default(),
             filters_open: false,
+            favourite_type: None,
             items: Load::Idle,
             total: 0,
             loading_more: false,
+            load_more_failed: false,
             scroll: UniformListScrollHandle::new(),
             filter_options: Load::Idle,
+            _theme_watch: None,
         }
     }
 
@@ -172,12 +234,14 @@ impl LibraryView {
             .recursive(true);
 
         match self.kind {
-            ListKind::Resume | ListKind::NextUp => {}
+            ListKind::Resume | ListKind::NextUp { .. } => {}
             _ => {
                 query = query.parent(self.parent_id.clone());
             }
         }
-        if let Some(types) = self.kind.item_types() {
+        if let Some(types) = self.favourite_type {
+            query = query.item_types(types);
+        } else if let Some(types) = self.kind.item_types() {
             query = query.item_types(types);
         }
         if self.kind.is_filterable() {
@@ -195,31 +259,84 @@ impl LibraryView {
             return;
         };
         self.items = Load::Loading;
+        self.load_more_failed = false;
         let query = self.query(0);
         let kind = self.kind;
+        let favourite_type = self.favourite_type;
 
         cx.spawn(async move |this, cx| {
             let result = super::super::data::request(async move {
                 match kind {
                     ListKind::Resume => client.resume(PAGE_SIZE).await,
-                    ListKind::NextUp => {
+                    ListKind::NextUp { merged } => {
                         let cutoff = tsukimi_core::client::JellyfinClient::next_up_date_cutoff();
-                        client.next_up(PAGE_SIZE, &cutoff).await
+                        if merged {
+                            client.next_up_merged(NEXT_UP_LIMIT, &cutoff).await
+                        } else {
+                            client.next_up(NEXT_UP_LIMIT, &cutoff).await
+                        }
                     }
                     ListKind::Favourites => {
-                        client
-                            .favourites(
-                                query
-                                    .include_item_types
-                                    .as_deref()
-                                    .unwrap_or("Movie,Series"),
-                                0,
-                                PAGE_SIZE,
-                                query.sort_by.as_deref().unwrap_or("SortName"),
-                                query.sort_order,
-                                &query.filters,
-                            )
-                            .await
+                        // Keep the seven shelf requests independent, as in the
+                        // GTK page.  Besides avoiding a truncated mixed result,
+                        // this means one unsupported type cannot hide the rest.
+                        if let Some(item_type) = favourite_type {
+                            client
+                                .favourites(
+                                    item_type,
+                                    0,
+                                    PAGE_SIZE,
+                                    query.sort_by.as_deref().unwrap_or("SortName"),
+                                    query.sort_order,
+                                    &query.filters,
+                                )
+                                .await
+                        } else {
+                            let kinds = [
+                                "Movie",
+                                "Series",
+                                "Episode",
+                                "People",
+                                "MusicAlbum",
+                                "BoxSet",
+                                "TvChannel",
+                            ];
+                            let lists = futures_util::future::join_all(kinds.iter().map(
+                                |item_type| async {
+                                    (
+                                        *item_type,
+                                        client
+                                            .favourites(
+                                                item_type,
+                                                0,
+                                                12,
+                                                "SortName",
+                                                SortOrder::Ascending,
+                                                &query.filters,
+                                            )
+                                            .await,
+                                    )
+                                },
+                            ))
+                            .await;
+                            let mut combined = Vec::new();
+                            let mut total = 0;
+                            for (item_type, result) in lists {
+                                match result {
+                                    Ok(list) => {
+                                        total += list.total_record_count;
+                                        combined.extend(list.items);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%item_type, "favourites shelf failed: {error}");
+                                    }
+                                }
+                            }
+                            Ok(List {
+                                items: combined,
+                                total_record_count: total,
+                            })
+                        }
                     }
                     ListKind::All => client.items(&query).await,
                 }
@@ -249,7 +366,8 @@ impl LibraryView {
     /// build disabled scroll loading for them too.
     fn load_more(&mut self, cx: &mut Context<Self>) {
         if self.loading_more
-            || matches!(self.kind, ListKind::Resume | ListKind::NextUp)
+            || self.load_more_failed
+            || matches!(self.kind, ListKind::Resume | ListKind::NextUp { .. })
             || !matches!(self.items, Load::Ready(_))
         {
             return;
@@ -291,10 +409,16 @@ impl LibraryView {
 
             this.update(cx, |view, cx| {
                 view.loading_more = false;
-                if let Ok(list) = result {
-                    view.total = list.total_record_count.max(0) as u32;
-                    if let Load::Ready(items) = &mut view.items {
-                        items.extend(list.items);
+                match result {
+                    Ok(list) => {
+                        view.total = list.total_record_count.max(0) as u32;
+                        if let Load::Ready(items) = &mut view.items {
+                            items.extend(list.items);
+                        }
+                    }
+                    Err(message) => {
+                        tracing::warn!("loading the next page failed: {message}");
+                        view.load_more_failed = true;
                     }
                 }
                 cx.notify();
@@ -316,8 +440,7 @@ impl LibraryView {
 
         cx.spawn(async move |this, cx| {
             let result = super::super::data::request(async move {
-                let mut groups = Vec::new();
-                for (key, label, kind) in [
+                let requested = [
                     (
                         "genre",
                         t("Genre"),
@@ -339,8 +462,17 @@ impl LibraryView {
                         tsukimi_core::client::FilterListKind::Studios,
                     ),
                     ("tag", t("Tag"), tsukimi_core::client::FilterListKind::Tags),
-                ] {
-                    match client.filters(kind).await {
+                ];
+                let results = futures_util::future::join_all(requested.into_iter().map(
+                    |(key, label, kind)| {
+                        let client = client.clone();
+                        async move { (key, label, kind, client.filters(kind).await) }
+                    },
+                ))
+                .await;
+                let mut groups = Vec::new();
+                for (key, label, kind, result) in results {
+                    match result {
                         Ok(list) => groups.push(FilterGroup {
                             key,
                             label,
@@ -372,42 +504,40 @@ impl LibraryView {
         .detach();
     }
 
-    /// Number of columns that fit `available_width`.
-    fn columns(available_width: f32) -> usize {
-        (((available_width + GAP) / (MIN_CARD_WIDTH + GAP)).floor() as usize).max(1)
-    }
-
-    fn card_width(available_width: f32, columns: usize) -> f32 {
-        ((available_width - GAP * (columns.saturating_sub(1)) as f32) / columns as f32).max(80.0)
-    }
-
     fn render_grid(
         &self, items: &[MediaItem], available_width: f32, theme: Theme, cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let nav = self.nav.clone();
-        let columns = Self::columns(available_width);
-        let card_width = Self::card_width(available_width, columns);
+        let columns = grid_columns(available_width);
+        let card_width = grid_card_width(available_width, columns);
         // Portrait cards are 3:2 tall plus two text lines; the row height has to
         // include the label or rows would overlap their neighbours.
-        let row_height = card_width * 1.5 + 44.0 + GAP;
+        let is_next_up = matches!(self.kind, ListKind::NextUp { .. });
+        let row_height = if is_next_up {
+            widgets::card_height(CardShape::Backdrop, card_width) + GAP
+        } else {
+            grid_row_height(card_width)
+        };
         let row_count = items.len().div_ceil(columns);
 
-        let scroll = self.scroll.clone();
         let total = self.total;
         let loaded = items.len();
-        let paged = !matches!(self.kind, ListKind::Resume | ListKind::NextUp);
+        let paged = !matches!(self.kind, ListKind::Resume | ListKind::NextUp { .. });
 
-        // `uniform_list` renders a range of *rows*; the closure maps each row back
-        // onto a slice of the item vector.
-        let items = items.to_vec();
-        uniform_list(
+        // The element renders a range of *rows* at the height declared here; the
+        // closure reads the items straight from the view instead of cloning the
+        // whole list on every frame, and is only called for rows that are about
+        // to be painted.
+        virtual_rows(
             "library-grid",
             row_count,
+            px(row_height),
             cx.processor(move |view, range: std::ops::Range<usize>, _window, _cx| {
                 // Fetch the next page once the viewport reaches the final row.
                 if paged && range.end >= row_count && (loaded as u32) < total {
                     view.load_more(_cx);
                 }
+                let items = view.items.ready().map(Vec::as_slice).unwrap_or(&[]);
 
                 let mut rows = Vec::with_capacity(range.len());
                 for row in range {
@@ -417,8 +547,12 @@ impl LibraryView {
                         match items.get(index) {
                             Some(item) => cells.push(
                                 widgets::card(
-                                    item.clone(),
-                                    CardShape::Portrait,
+                                    item,
+                                    if is_next_up {
+                                        CardShape::Backdrop
+                                    } else {
+                                        CardShape::Portrait
+                                    },
                                     px(card_width),
                                     theme,
                                     &nav,
@@ -455,23 +589,20 @@ impl LibraryView {
         &self, items: &[MediaItem], theme: Theme, cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let nav = self.nav.clone();
-        let items = items.to_vec();
-        let total = self.total;
         let loaded = items.len();
         let rows = items.len();
-        // Episodes and tracks are visually tall rows; a full library list is not
-        // paged here because row mode is only used for those two hierarchies.
-        let _ = total;
 
-        uniform_list(
+        virtual_rows(
             "library-list",
             rows,
+            px(ROW_HEIGHT),
             cx.processor(move |view, range: std::ops::Range<usize>, _window, _cx| {
                 if range.end >= rows && (loaded as u32) < view.total {
                     view.load_more(_cx);
                 }
+                let items = view.items.ready().map(Vec::as_slice).unwrap_or(&[]);
                 range
-                    .filter_map(|index| items.get(index).cloned())
+                    .filter_map(|index| items.get(index))
                     .map(|item| {
                         widgets::list_row(item, theme, &nav, px(ROW_HEIGHT), true)
                             .into_any_element()
@@ -483,6 +614,100 @@ impl LibraryView {
         .w_full()
         .h_full()
         .into_any_element()
+    }
+
+    pub fn favourite_category(nav: Nav, kind: &'static str, title: String) -> Self {
+        let mut view = Self::new(nav, String::new(), title, None, ListKind::Favourites);
+        view.favourite_type = Some(kind);
+        view
+    }
+
+    fn render_favourites(
+        &self, items: &[MediaItem], theme: Theme, cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // Square covers: album art, a person, a channel. The caption below each
+        // one is what makes a row of artwork readable without hovering.
+        let card_width = 176.0;
+        let groups: [(&str, &str); 7] = [
+            ("Movie", "Favourite Movie"),
+            ("Series", "Favourite Series"),
+            ("Episode", "Favourite Episode"),
+            ("People", "Favourite People"),
+            ("MusicAlbum", "Favourite Album"),
+            ("BoxSet", "Favourite Box Set"),
+            ("TvChannel", "Favourite TV"),
+        ];
+        div()
+            .id("liked-rows")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_8))
+            .children(groups.into_iter().filter_map(|(kind, label)| {
+                let group: Vec<&MediaItem> = items
+                    .iter()
+                    .filter(|item| {
+                        item.item_type == kind || (kind == "People" && item.item_type == "Person")
+                    })
+                    .collect();
+                if group.is_empty() {
+                    return None;
+                }
+                let nav = self.nav.clone();
+
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_3))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .gap_4()
+                                .child(widgets::section_header(t(label), theme))
+                                .child(widgets::rail_more_button(
+                                    format!("more-{kind}"),
+                                    theme,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.nav.go(
+                                            super::super::router::Route::FavoriteCategory {
+                                                kind,
+                                                title: t(label),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("liked-{kind}")))
+                                .w_full()
+                                .overflow_x_scroll()
+                                .flex()
+                                .flex_row()
+                                .gap(px(GAP))
+                                // One card component for every rail in the app:
+                                // the same hover, the same progress line and the
+                                // same click target as a poster in a grid.
+                                .children(group.into_iter().map(|item| {
+                                    widgets::card(
+                                        item,
+                                        CardShape::Square,
+                                        px(card_width),
+                                        theme,
+                                        &nav,
+                                    )
+                                    .into_any_element()
+                                })),
+                        ),
+                )
+            }))
+            .into_any_element()
     }
 
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -500,56 +725,84 @@ impl LibraryView {
                     &[("count", &total.to_string())],
                 )
             }
-            _ => String::new(),
+            _ => t("Loading…"),
         };
 
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .justify_between()
+            .gap_4()
+            .flex_wrap()
             .w_full()
-            .pb_2()
+            .pb(px(SPACE_4))
+            .child(
+                // The page's one title, with the count beside it rather than on
+                // a row of its own: "Movies · 214" reads as one thing.
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(self.title.clone()),
+                    )
+                    .child(div().text_sm().text_color(theme.text_muted).child(count)),
+            )
+            // Both controls sit in one right-aligned group. As direct children
+            // of a `justify_between` row they were spread across the window, one
+            // in the middle and one at the edge.
             .child(
                 div()
-                    .flex_1()
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child(count),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .when(self.kind.is_filterable(), |this| {
+                        this.child(widgets::ghost_button(
+                            "library-filter",
+                            if self.filters.is_empty() {
+                                t("Filter")
+                            } else {
+                                t("Filter ·on")
+                            },
+                            theme,
+                            cx.listener(|view, _, _, cx| {
+                                view.filters_open = !view.filters_open;
+                                if view.filters_open {
+                                    view.load_filter_options(cx);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(widgets::ghost_button(
+                        "library-layout",
+                        match self.layout {
+                            LayoutMode::Grid => t("List"),
+                            LayoutMode::List => t("Grid"),
+                        },
+                        theme,
+                        cx.listener(|view, _, _, cx| {
+                            view.layout = match view.layout {
+                                LayoutMode::Grid => LayoutMode::List,
+                                LayoutMode::List => LayoutMode::Grid,
+                            };
+                            cx.notify();
+                        }),
+                    )),
             )
-            .when(self.kind.is_filterable(), |this| {
-                this.child(widgets::ghost_button(
-                    "library-filter",
-                    if self.filters.is_empty() {
-                        t("Filter")
-                    } else {
-                        t("Filter ·on")
-                    },
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.filters_open = !view.filters_open;
-                        if view.filters_open {
-                            view.load_filter_options(cx);
-                        }
-                        cx.notify();
-                    }),
-                ))
-            })
-            .child(widgets::ghost_button(
-                "library-layout",
-                match self.layout {
-                    LayoutMode::Grid => t("List"),
-                    LayoutMode::List => t("Grid"),
-                },
-                theme,
-                cx.listener(|view, _, _, cx| {
-                    view.layout = match view.layout {
-                        LayoutMode::Grid => LayoutMode::List,
-                        LayoutMode::List => LayoutMode::Grid,
-                    };
-                    cx.notify();
-                }),
-            ))
     }
 
     /// The filter popover.
@@ -568,7 +821,7 @@ impl LibraryView {
             .max_h(px(420.0))
             .overflow_y_scroll()
             .p_3()
-            .rounded_md()
+            .rounded(px(RADIUS_DIALOG))
             .bg(theme.surface)
             .border_1()
             .border_color(theme.border)
@@ -659,7 +912,7 @@ impl LibraryView {
                 panel = panel.child(widgets::spinner(theme));
             }
             Load::Failed(message) => {
-                panel = panel.child(widgets::error_block(message, theme));
+                panel = panel.child(widgets::error_block(&message, theme));
             }
             Load::Ready(groups) => {
                 for group in groups {
@@ -768,6 +1021,8 @@ impl LibraryView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.items = Load::Idle;
         self.total = 0;
+        self.loading_more = false;
+        self.load_more_failed = false;
         self.scroll = UniformListScrollHandle::new();
         self.load(cx);
         cx.notify();
@@ -776,19 +1031,35 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _timer = crate::perf::time("grid.render");
         self.load(cx);
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe_repaint(cx));
+        }
 
         let theme = *Theme::current(cx);
-        let available = f32::from(window.viewport_size().width) - 32.0;
+        let hidden = self
+            .session
+            .settings()
+            .is_some_and(|handle| handle.settings().window.is_overlay);
+        let available =
+            super::super::shell::content_width(f32::from(window.viewport_size().width), hidden)
+                - 2.0 * PAGE_GUTTER;
 
         // The arms are genuinely different element types (`uniform_list` versus a
         // centred text block), so they are boxed into one `AnyElement`.
         let body: gpui::AnyElement = match &self.items {
             Load::Idle | Load::Loading => widgets::spinner(theme),
-            Load::Failed(message) => widgets::error_block(message, theme),
+            Load::Failed(message) => widgets::error_block(&message, theme),
             Load::Ready(items) if items.is_empty() => {
                 widgets::empty_block(&t("Nothing here yet."), theme)
             }
+            Load::Ready(items)
+                if self.kind == ListKind::Favourites && self.favourite_type.is_none() =>
+            {
+                self.render_favourites(items, theme, cx)
+            }
+
             Load::Ready(items) => match self.layout {
                 LayoutMode::Grid => self.render_grid(items, available, theme, cx),
                 LayoutMode::List => self.render_list(items, theme, cx),
@@ -799,8 +1070,12 @@ impl Render for LibraryView {
             .flex()
             .flex_col()
             .size_full()
-            .p_4()
-            .child(self.toolbar(theme, cx))
+            .px(px(PAGE_GUTTER))
+            .pt(px(SPACE_6))
+            .when(
+                self.kind != ListKind::Favourites || self.favourite_type.is_some(),
+                |root| root.child(self.toolbar(theme, cx)),
+            )
             .child(div().flex_1().min_h_0().w_full().child(body))
             .when(self.filters_open, |this| {
                 this.child(
@@ -828,5 +1103,32 @@ impl LibraryView {
             view.layout = LayoutMode::List;
         }
         view
+    }
+}
+
+#[cfg(test)]
+mod favourites_tests {
+    use super::*;
+    use crate::library::{
+        nav::SharedRouter,
+        router::Route,
+    };
+    #[test]
+    fn category_paging_preserves_type_and_sidebar_selection() {
+        let router = SharedRouter::new(Route::Favorites);
+        let nav = Nav::new(router, Session::detached());
+        let view = LibraryView::favourite_category(nav, "Series", "Favourite Series".into());
+        for start in [0, PAGE_SIZE] {
+            assert_eq!(
+                view.query(start).include_item_types.as_deref(),
+                Some("Series")
+            );
+        }
+        let page = Route::FavoriteCategory {
+            kind: "Series",
+            title: "Favourite Series".into(),
+        };
+        assert_eq!(page.section(), Route::Favorites.section());
+        assert_eq!(page.title(), "Favourite Series");
     }
 }

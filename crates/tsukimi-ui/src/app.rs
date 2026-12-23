@@ -93,9 +93,11 @@ impl Args {
             None => "info",
         };
 
-        // Lossy parsing rather than a directive list so `RUST_LOG` can still add
-        // module-level overrides on top.
-        let filter = EnvFilter::builder().parse_lossy(format!("{level},wgpu=warn,wgpu_hal=warn"));
+        // GPUI adds the complete asset URI (including the image query token)
+        // even to URL-free transport errors. Report failures in http.rs instead.
+        let filter = EnvFilter::builder().parse_lossy(format!(
+            "{level},wgpu=warn,wgpu_hal=warn,gpui::asset_cache=off"
+        ));
 
         let builder = tracing_subscriber::fmt()
             .with_timer(ChronoLocal::rfc_3339())

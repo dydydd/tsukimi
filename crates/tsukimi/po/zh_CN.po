@@ -2219,6 +2219,102 @@ msgstr ""
 "Gracealina clover <zhiweishuisheng@gmail.com>\n"
 "dyphire <qimoge@gmail.com>"
 
+msgid "Continue {time}"
+msgstr "继续播放 {time}"
+
+msgid "Play from start"
+msgstr "从头播放"
+
+msgid "Starting…"
+msgstr "正在启动…"
+
+msgid "{time} left"
+msgstr "剩余 {time}"
+
+msgid "More"
+msgstr "更多"
+
+msgid "Continue"
+msgstr "继续播放"
+
+msgid "Mark watched"
+msgstr "标为已看"
+
+msgid "Unwatch"
+msgstr "标为未看"
+
+msgid "Unfavourite"
+msgstr "取消收藏"
+
+msgid "Details"
+msgstr "详情"
+
+msgid "More Like This"
+msgstr "更多相似内容"
+
+msgid "Audio and Subtitles"
+msgstr "音轨与字幕"
+
+msgid "The server offers one file for this title."
+msgstr "仅有一个版本"
+
+msgid "No description available."
+msgstr "暂无简介"
+
+msgid "No episodes in this season."
+msgstr "本季暂无剧集"
+
+msgid "Episode {index}"
+msgstr "第 {index} 集"
+
+msgid "Latest {library}"
+msgstr "最近添加 · {library}"
+
+msgid "Resume {time}"
+msgstr "继续播放 {time}"
+
+msgid "Version {letter}"
+msgstr "版本 {letter}"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "Track {index}"
+msgstr "轨道 {index}"
+
+msgid "{label} (external)"
+msgstr "{label}（外挂）"
+
+msgid "{count} seasons"
+msgstr "共 {count} 季"
+
+msgid "Could not start playback of {title}"
+msgstr "无法播放《{title}》"
+
+msgid "There is no next episode to play."
+msgstr "暂无可播放的下一集"
+
+msgid "There are no episodes to play."
+msgstr "暂无可播放的剧集"
+
+msgid "Pick an episode below to play this."
+msgstr "请在下方选择剧集"
+
+msgid "Sign in to play."
+msgstr "请登录后播放"
+
+msgid "Report playback progress"
+msgstr "上报播放进度"
+
+msgid "Cast and Crew"
+msgstr "演职人员"
+
+msgid "Retry"
+msgstr "重试"
+
+msgid "Season {number}"
+msgstr "第 {number} 季"
+
 #~ msgid "Danmaku disabled"
 #~ msgstr "弹幕停用"
 
@@ -2446,9 +2542,6 @@ msgstr ""
 
 #~ msgid "Force Stereo"
 #~ msgstr "强制立体声"
-
-#~ msgid "More"
-#~ msgstr "更多"
 
 #~ msgid "More Video Settings"
 #~ msgstr "更多视频设置"

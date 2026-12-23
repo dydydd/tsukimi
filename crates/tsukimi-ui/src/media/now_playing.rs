@@ -181,6 +181,7 @@ pub struct NowPlaying {
     current: Option<usize>,
     shuffle: bool,
     repeat: RepeatMode,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl NowPlaying {
@@ -199,6 +200,7 @@ impl NowPlaying {
             current: None,
             shuffle: false,
             repeat: RepeatMode::Off,
+            _theme_watch: None,
         }
     }
 
@@ -211,6 +213,7 @@ impl NowPlaying {
             current: None,
             shuffle: false,
             repeat: RepeatMode::Off,
+            _theme_watch: None,
         }
     }
 
@@ -507,6 +510,9 @@ fn position_bar(state: &PlayerState, theme: Theme) -> impl IntoElement {
 
 impl Render for NowPlaying {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe(cx, |view, theme| view.theme = *theme));
+        }
         let theme = self.theme;
         let paused = self.state.paused;
         let times = self.time_label();
@@ -576,75 +582,63 @@ impl Render for NowPlaying {
                 ),
         );
 
-        // Position slider and times.
-        root = root.child(
-            div()
+        // Queue.
+        if !self.queue.is_empty() {
+            let mut list = div()
+                .id("now-playing:queue")
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(position_bar(&self.state, theme))
-                .child(
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll();
+
+            for (index, entry) in self.queue.iter().enumerate() {
+                let selected = self.current == Some(index);
+                let entry_id = entry.item_id.clone();
+                list = list.child(
                     div()
+                        .id(SharedString::from(format!("queue:{entry_id}")))
                         .flex()
-                        .justify_between()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(
-                            times
-                                .as_ref()
-                                .map(|(position, _)| position.clone())
-                                .unwrap_or_else(|| "--:--".to_string()),
-                        ))
-                        .child(SharedString::from(
-                            times
-                                .as_ref()
-                                .map(|(_, duration)| duration.clone())
-                                .unwrap_or_else(|| "--:--".to_string()),
-                        )),
-                ),
-        );
-
-        // Transport.
-        root = root.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(transport_button(
-                    Transport::Previous,
-                    paused,
-                    theme,
-                    cx.listener(|view, _, _, _| {
-                        // The caller owns URL construction; without it, only the
-                        // index moves, which is still the correct visible result.
-                        if let Some(index) = view.previous_index() {
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.accent.opacity(0.18)
+                        } else {
+                            theme.background
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(if selected { theme.accent } else { theme.text })
+                                .child(SharedString::from(entry.title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(
+                                    entry
+                                        .duration
+                                        .map(|duration| format_seconds(duration as i64))
+                                        .unwrap_or_default(),
+                                )),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            // Selecting moves the highlight; playing needs the
+                            // caller's URL builder, so it calls `play_index` itself.
                             view.current = Some(index);
-                        }
-                    }),
-                ))
-                .child(transport_button(
-                    Transport::PlayPause,
-                    paused,
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.toggle_pause();
-                        cx.notify();
-                    }),
-                ))
-                .child(transport_button(
-                    Transport::Next,
-                    paused,
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(index) = view.next_index() {
-                            view.current = Some(index);
-                        }
-                        cx.notify();
-                    }),
-                )),
-        );
-
+                            cx.notify();
+                        })),
+                );
+            }
+            root = root.child(list);
+        }
         // Repeat and shuffle.
         root = root.child(
             div()
@@ -696,61 +690,74 @@ impl Render for NowPlaying {
                 ),
         );
 
-        // Queue.
-        if !self.queue.is_empty() {
-            let mut list = div()
+        // Transport.
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(transport_button(
+                    Transport::Previous,
+                    paused,
+                    theme,
+                    cx.listener(|view, _, _, _| {
+                        // The caller owns URL construction; without it, only the
+                        // index moves, which is still the correct visible result.
+                        if let Some(index) = view.previous_index() {
+                            view.current = Some(index);
+                        }
+                    }),
+                ))
+                .child(transport_button(
+                    Transport::PlayPause,
+                    paused,
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_pause();
+                        cx.notify();
+                    }),
+                ))
+                .child(transport_button(
+                    Transport::Next,
+                    paused,
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        if let Some(index) = view.next_index() {
+                            view.current = Some(index);
+                        }
+                        cx.notify();
+                    }),
+                )),
+        );
+
+        // Position slider and times.
+        root = root.child(
+            div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .max_h(px(180.0))
-                .overflow_y_hidden();
-
-            for (index, entry) in self.queue.iter().enumerate() {
-                let selected = self.current == Some(index);
-                let entry_id = entry.item_id.clone();
-                list = list.child(
+                .child(position_bar(&self.state, theme))
+                .child(
                     div()
-                        .id(SharedString::from(format!("queue:{entry_id}")))
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(if selected {
-                            theme.accent.opacity(0.18)
-                        } else {
-                            theme.background
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(if selected { theme.accent } else { theme.text })
-                                .child(SharedString::from(entry.title.clone())),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(
-                                    entry
-                                        .duration
-                                        .map(|duration| format_seconds(duration as i64))
-                                        .unwrap_or_default(),
-                                )),
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            // Selecting moves the highlight; playing needs the
-                            // caller's URL builder, so it calls `play_index` itself.
-                            view.current = Some(index);
-                            cx.notify();
-                        })),
-                );
-            }
-            root = root.child(list);
-        }
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(
+                            times
+                                .as_ref()
+                                .map(|(position, _)| position.clone())
+                                .unwrap_or_else(|| "--:--".to_string()),
+                        ))
+                        .child(SharedString::from(
+                            times
+                                .as_ref()
+                                .map(|(_, duration)| duration.clone())
+                                .unwrap_or_else(|| "--:--".to_string()),
+                        )),
+                ),
+        );
 
         // Nothing to show yet.
         if self.queue.is_empty() {

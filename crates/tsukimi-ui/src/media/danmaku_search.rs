@@ -388,6 +388,7 @@ pub struct DanmakuSearch {
     pub notice: Option<String>,
     pub memo: MatchMemo,
     theme: Theme,
+    _theme_watch: Option<gpui::Subscription>,
 }
 
 impl DanmakuSearch {
@@ -405,6 +406,7 @@ impl DanmakuSearch {
             notice: None,
             memo: MatchMemo::new(),
             theme,
+            _theme_watch: None,
         }
     }
 
@@ -652,6 +654,9 @@ fn status_line(status: &DanmakuStatus, theme: Theme) -> AnyElement {
 
 impl Render for DanmakuSearch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._theme_watch.is_none() {
+            self._theme_watch = Some(Theme::observe(cx, |view, theme| view.theme = *theme));
+        }
         let theme = self.theme;
         let busy = self.status.is_busy();
 

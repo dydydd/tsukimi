@@ -48,7 +48,7 @@ pub const RESUME_FIELDS: &str =
 ///
 /// `MediaSources` is required here: the detail screen negotiates playback from
 /// these, and the server omits them unless requested.
-pub const DETAIL_FIELDS: &str = "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,Status,EndDate,CommunityRating,MediaSources";
+pub const DETAIL_FIELDS: &str = "Overview,Taglines,People,Studios,Genres,Tags,ExternalUrls,PremiereDate,ProviderIds,BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,Status,EndDate,CommunityRating,MediaSources";
 
 /// One row of the "filters" panel, flattened into query parameters.
 ///

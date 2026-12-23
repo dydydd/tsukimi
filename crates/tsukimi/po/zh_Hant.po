@@ -2250,6 +2250,102 @@ msgstr ""
 "dyphire <qimoge@gmail.com>"
 
 #, fuzzy
+msgid "Continue {time}"
+msgstr "繼續播放 {time}"
+
+msgid "Play from start"
+msgstr "從頭播放"
+
+msgid "Starting…"
+msgstr "正在啟動…"
+
+msgid "{time} left"
+msgstr "剩餘 {time}"
+
+msgid "More"
+msgstr "更多"
+
+msgid "Continue"
+msgstr "繼續播放"
+
+msgid "Mark watched"
+msgstr "標為已看"
+
+msgid "Unwatch"
+msgstr "標為未看"
+
+msgid "Unfavourite"
+msgstr "取消收藏"
+
+msgid "Details"
+msgstr "詳細資料"
+
+msgid "More Like This"
+msgstr "更多相似內容"
+
+msgid "Audio and Subtitles"
+msgstr "音軌與字幕"
+
+msgid "The server offers one file for this title."
+msgstr "僅有一個版本"
+
+msgid "No description available."
+msgstr "暫無簡介"
+
+msgid "No episodes in this season."
+msgstr "本季暫無劇集"
+
+msgid "Episode {index}"
+msgstr "第 {index} 集"
+
+msgid "Latest {library}"
+msgstr "最近加入 · {library}"
+
+msgid "Resume {time}"
+msgstr "繼續播放 {time}"
+
+msgid "Version {letter}"
+msgstr "版本 {letter}"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "Track {index}"
+msgstr "軌道 {index}"
+
+msgid "{label} (external)"
+msgstr "{label}（外掛）"
+
+msgid "{count} seasons"
+msgstr "共 {count} 季"
+
+msgid "Could not start playback of {title}"
+msgstr "無法播放《{title}》"
+
+msgid "There is no next episode to play."
+msgstr "暫無可播放的下一集"
+
+msgid "There are no episodes to play."
+msgstr "暫無可播放的劇集"
+
+msgid "Pick an episode below to play this."
+msgstr "請在下方選擇劇集"
+
+msgid "Sign in to play."
+msgstr "請登入後播放"
+
+msgid "Report playback progress"
+msgstr "回報播放進度"
+
+msgid "Cast and Crew"
+msgstr "演職人員"
+
+msgid "Retry"
+msgstr "重試"
+
+msgid "Season {number}"
+msgstr "第 {number} 季"
+
 #~ msgid "Danmaku disabled"
 #~ msgstr "彈幕設定"
 
@@ -2441,9 +2537,6 @@ msgstr ""
 
 #~ msgid "Force Stereo"
 #~ msgstr "強制立體聲"
-
-#~ msgid "More"
-#~ msgstr "更多"
 
 #~ msgid "More Video Settings"
 #~ msgstr "更多影片設定"

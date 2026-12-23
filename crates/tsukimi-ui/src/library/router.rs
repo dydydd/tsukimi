@@ -17,10 +17,20 @@ use tsukimi_platform::i18n::t;
 pub enum Route {
     /// Continue watching, next up, and one "latest" rail per library.
     Home,
+    /// The server's next-up queue.
+    NextUp {
+        merged: bool,
+    },
     /// Favourites across every library.
     Favorites,
+    FavoriteCategory {
+        kind: &'static str,
+        title: String,
+    },
     /// A search, optionally already carrying a term (used when returning to it).
-    Search { query: String },
+    Search {
+        query: String,
+    },
     /// One library's contents, as a poster grid or a row list.
     Library {
         id: String,
@@ -28,7 +38,9 @@ pub enum Route {
         collection: Option<String>,
     },
     /// A film, series, season, album or song.
-    Detail { id: String },
+    Detail {
+        id: String,
+    },
     /// The server list: the entry point before any account exists.
     Servers,
     /// "Add server": URL probe, then login.
@@ -47,7 +59,15 @@ impl Route {
     pub fn title(&self) -> String {
         match self {
             Route::Home => t("Home"),
-            Route::Favorites => t("Favourites"),
+            Route::NextUp { merged } => {
+                if *merged {
+                    t("Continue Watching")
+                } else {
+                    t("Next Up")
+                }
+            }
+            Route::Favorites => t("Liked"),
+            Route::FavoriteCategory { title, .. } => title.clone(),
             Route::Search { .. } => t("Search"),
             Route::Library { name, .. } => name.clone(),
             Route::Detail { .. } => t("Details"),
@@ -66,7 +86,8 @@ impl Route {
     pub fn section(&self) -> Option<Section> {
         match self {
             Route::Home => Some(Section::Home),
-            Route::Favorites => Some(Section::Favorites),
+            Route::Favorites | Route::FavoriteCategory { .. } => Some(Section::Favorites),
+            Route::NextUp { .. } => Some(Section::Home),
             Route::Search { .. } => Some(Section::Search),
             Route::Library { id, .. } => Some(Section::Library(id.clone())),
             Route::Servers | Route::AddServer => Some(Section::Servers),
@@ -185,6 +206,14 @@ mod tests {
         let mut stack = NavStack::new(Route::Home);
         assert!(!stack.push(Route::Home));
         assert!(!stack.can_go_back());
+    }
+
+    #[test]
+    fn next_up_is_a_real_navigable_route() {
+        let mut stack = NavStack::new(Route::Home);
+        assert!(stack.push(Route::NextUp { merged: false }));
+        assert_eq!(stack.current(), Some(&Route::NextUp { merged: false }));
+        assert_eq!(stack.go_back(), Some(&Route::Home));
     }
 
     #[test]

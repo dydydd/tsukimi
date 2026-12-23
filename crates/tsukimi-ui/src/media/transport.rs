@@ -19,6 +19,7 @@ use tsukimi_mpv::{
     MpvPlayer,
     PlayerEvent,
     PropertyChange,
+    PropertyValueType,
 };
 use tsukimi_platform::i18n::t;
 
@@ -41,12 +42,14 @@ pub struct PlayerState {
     pub position: f64,
     /// Duration in seconds; `None` until the container is parsed.
     pub duration: Option<f64>,
-    /// End of the demuxer cache in seconds, for the buffered bar.
+    /// End of the demuxer cache, as a playback position in seconds.
     ///
-    /// mpv's `demuxer-cache-time` is not in the mpv crate's observed-property
-    /// list, so this stays at whatever the caller last set. The seek bar treats
-    /// `None` as "draw no buffer fill", which is the honest rendering of an
-    /// unknown cache extent.
+    /// Folded from mpv's `demuxer-cache-time`, which is the cache end in the file's
+    /// own timeline (`time-pos` plus the cached duration). `None` while the cache
+    /// is inactive or has no extent (a plain local file), which the seek bar draws
+    /// as "no fill" instead of keeping the previous file's extent. mpv can briefly
+    /// report a value behind the playhead for an empty cache; [`Self::buffered_progress`]
+    /// clamps that to the played fraction, so the bar never shrinks below it.
     pub buffered: Option<f64>,
     /// Volume 0-100.
     pub volume: f64,
@@ -84,72 +87,136 @@ impl Default for PlayerState {
 }
 
 impl PlayerState {
-    /// Applies one event, returning nothing because the caller repaints
-    /// unconditionally.
+    /// Applies one event, reporting whether anything drawn may have changed.
+    ///
+    /// The report is computed field by field rather than by comparing against a
+    /// clone of the previous state: `time-pos` arrives several times a second and
+    /// cloning `tracks` for every position tick was pure overhead. Every field an
+    /// event can write is covered, so a change to the position, the subtitles, the
+    /// cache extent or an error is never missed.
     ///
     /// Taking the whole [`PlayerEvent`] means the UI's event loop is one match and
     /// the state transitions are testable without an mpv instance.
-    pub fn apply(&mut self, event: &PlayerEvent) {
+    pub fn apply(&mut self, event: &PlayerEvent) -> bool {
         match event {
             PlayerEvent::FileLoaded { duration } => {
+                // A new file has no known cache extent; the previous file's fill
+                // must not survive into it.
+                let changed = self.loading
+                    || self.buffering
+                    || !self.seekable
+                    || self.error.is_some()
+                    || self.position != 0.0
+                    || self.buffered.is_some()
+                    || self.duration != *duration;
                 self.loading = false;
                 self.buffering = false;
                 self.seekable = true;
                 self.error = None;
                 self.position = 0.0;
+                self.buffered = None;
                 self.duration = *duration;
+                changed
             }
             PlayerEvent::EndFile { reason, error } => {
+                // The cache is gone with the file, so its fill is cleared here and
+                // not kept until the property reports unavailable.
+                let mut changed =
+                    self.seekable || self.loading || self.buffering || self.buffered.is_some();
                 self.seekable = false;
                 self.loading = false;
                 self.buffering = false;
-                match reason {
-                    EndReason::Error => {
-                        // The one placeholder the player overlay shows, so it is
-                        // translated; mpv's own message is passed through as-is.
-                        self.error = Some(error.clone().unwrap_or_else(|| t("playback failed")));
+                self.buffered = None;
+                if *reason == EndReason::Error {
+                    // The one placeholder the player overlay shows, so it is
+                    // translated; mpv's own message is passed through as-is.
+                    let message = error.clone().unwrap_or_else(|| t("playback failed"));
+                    if self.error.as_deref() != Some(message.as_str()) {
+                        self.error = Some(message);
+                        changed = true;
                     }
-                    // A normal end, a user stop, or shutdown: the view keeps the
-                    // last frame rather than showing an error.
-                    EndReason::Eof | EndReason::Stop | EndReason::Quit | EndReason::Redirect => {}
                 }
+                // A normal end, a user stop, or shutdown keeps the last frame
+                // rather than showing an error.
+                changed
             }
             PlayerEvent::Seeking(seeking) => {
                 // A seek is a load, not a stall: show the spinner the same way.
+                let changed = self.loading != *seeking;
                 self.loading = *seeking;
+                changed
             }
             PlayerEvent::PlaybackRestart => {
+                let changed = self.loading || self.buffering;
                 self.loading = false;
                 self.buffering = false;
+                changed
             }
             PlayerEvent::TracksChanged(tracks) => {
-                self.tracks = tracks.clone();
+                if self.tracks.as_slice() == tracks.as_slice() {
+                    false
+                } else {
+                    self.tracks = tracks.clone();
+                    true
+                }
             }
             PlayerEvent::VideoSizeChanged { .. } => {
                 // The surface reads the size from the frame itself; the event is
                 // only a repaint trigger.
+                let changed = self.loading;
                 self.loading = false;
+                changed
             }
             PlayerEvent::Property(change) => self.apply_property(change),
             // `Log`, `QueueOverflow` and `Shutdown` do not change renderable
             // state; `Shutdown` is handled by the owning view.
-            PlayerEvent::Log { .. } | PlayerEvent::QueueOverflow | PlayerEvent::Shutdown => {}
+            PlayerEvent::Log { .. } | PlayerEvent::QueueOverflow | PlayerEvent::Shutdown => false,
         }
     }
 
-    fn apply_property(&mut self, change: &PropertyChange) {
+    fn apply_property(&mut self, change: &PropertyChange) -> bool {
         match change {
             PropertyChange::Position(position) => {
-                if let Some(position) = position {
-                    self.position = *position;
+                // An unavailable read is not a rewind; only a real value moves
+                // the playhead, and an identical repeat is not a repaint.
+                match position {
+                    Some(position) if *position != self.position => {
+                        self.position = *position;
+                        true
+                    }
+                    _ => false,
                 }
             }
-            PropertyChange::Duration(duration) => self.duration = *duration,
-            PropertyChange::Paused(paused) => self.paused = *paused,
-            PropertyChange::Volume(volume) => self.volume = *volume,
-            PropertyChange::Muted(muted) => self.muted = *muted,
-            PropertyChange::Speed(speed) => self.speed = *speed,
-            PropertyChange::PausedForCache(buffering) => self.buffering = *buffering,
+            PropertyChange::Duration(duration) => {
+                let changed = self.duration != *duration;
+                self.duration = *duration;
+                changed
+            }
+            PropertyChange::Paused(paused) => {
+                std::mem::replace(&mut self.paused, *paused) != *paused
+            }
+            PropertyChange::Volume(volume) => {
+                let changed = self.volume != *volume;
+                self.volume = *volume;
+                changed
+            }
+            PropertyChange::Muted(muted) => std::mem::replace(&mut self.muted, *muted) != *muted,
+            PropertyChange::Speed(speed) => {
+                let changed = self.speed != *speed;
+                self.speed = *speed;
+                changed
+            }
+            PropertyChange::PausedForCache(buffering) => {
+                std::mem::replace(&mut self.buffering, *buffering) != *buffering
+            }
+            PropertyChange::CacheTime(buffered) => {
+                let changed = self.buffered != *buffered;
+                self.buffered = *buffered;
+                changed
+            }
+            // The end-of-file flag is an action trigger for the view, which owns
+            // the end action; it is not something the snapshot draws.
+            PropertyChange::EofReached(_) => false,
         }
     }
 
@@ -233,6 +300,12 @@ pub fn snapshot_from(player: &MpvPlayer) -> PlayerState {
     // `MpvPlayer` already maps that to `Ok(None)` rather than an error.
     state.position = player.position().unwrap_or(None).unwrap_or(0.0);
     state.duration = player.duration().unwrap_or(None);
+    // The buffered bar's extent, read once for the snapshot; later changes arrive
+    // as `PropertyChange::CacheTime`.
+    state.buffered = player
+        .property("demuxer-cache-time", PropertyValueType::Double)
+        .ok()
+        .and_then(|value| value.as_f64());
     state.seekable = state.duration.is_some();
     state.loading = !state.seekable;
     state
@@ -478,8 +551,106 @@ mod tests {
     fn log_events_do_not_disturb_state() {
         let mut state = PlayerState::default();
         let before = state.clone();
-        state.apply(&PlayerEvent::QueueOverflow);
+        assert!(!state.apply(&PlayerEvent::QueueOverflow));
         assert_eq!(state, before);
+    }
+
+    /// The change report replaces the old `state != before` clone: a repeated
+    /// position must be free, and every field an event writes must still raise it.
+    #[test]
+    fn only_a_real_change_is_reported() {
+        let mut state = PlayerState::default();
+
+        assert!(
+            state.apply(&PlayerEvent::Property(PropertyChange::Position(Some(5.0)))),
+            "a new position is a change"
+        );
+        assert!(
+            !state.apply(&PlayerEvent::Property(PropertyChange::Position(Some(5.0)))),
+            "the same position again is not"
+        );
+        assert!(
+            !state.apply(&PlayerEvent::Property(PropertyChange::Position(None))),
+            "an unavailable read must not look like a rewind"
+        );
+        assert!(state.apply(&PlayerEvent::Property(PropertyChange::Paused(true))));
+        assert!(!state.apply(&PlayerEvent::Property(PropertyChange::Paused(true))));
+        assert!(state.apply(&PlayerEvent::Property(PropertyChange::Duration(Some(90.0)))));
+        assert!(
+            !state.apply(&PlayerEvent::Property(PropertyChange::Duration(Some(90.0)))),
+            "a repeated duration is not a repaint"
+        );
+        assert!(
+            !state.apply(&PlayerEvent::Property(PropertyChange::EofReached(true))),
+            "the end flag is an action trigger, not drawable state"
+        );
+    }
+
+    #[test]
+    fn the_cache_extent_drives_the_buffered_bar_and_can_clear() {
+        let mut state = PlayerState {
+            position: 10.0,
+            duration: Some(100.0),
+            ..Default::default()
+        };
+        assert_eq!(state.buffered_progress(), 0.0, "nothing buffered yet");
+
+        assert!(
+            state.apply(&PlayerEvent::Property(PropertyChange::CacheTime(Some(
+                40.0
+            )))),
+            "a cache report is a visual change"
+        );
+        assert!((state.buffered_progress() - 0.4).abs() < f64::EPSILON);
+        assert!(
+            !state.apply(&PlayerEvent::Property(PropertyChange::CacheTime(Some(
+                40.0
+            )))),
+            "the same extent is not"
+        );
+
+        assert!(state.apply(&PlayerEvent::Property(PropertyChange::CacheTime(None))));
+        assert_eq!(
+            state.buffered_progress(),
+            0.0,
+            "an unknown cache must clear the fill instead of keeping a stale one"
+        );
+        assert!(!state.apply(&PlayerEvent::Property(PropertyChange::CacheTime(None))));
+
+        // Unloading the file takes the cache with it, even if no unavailable
+        // property change is delivered before the end.
+        state.apply(&PlayerEvent::Property(PropertyChange::CacheTime(Some(
+            40.0,
+        ))));
+        assert!(state.apply(&PlayerEvent::EndFile {
+            reason: EndReason::Stop,
+            error: None,
+        }));
+        assert_eq!(state.buffered, None, "an ended file has no buffered extent");
+    }
+
+    #[test]
+    fn an_identical_track_list_is_not_a_repaint() {
+        let tracks = vec![
+            track(1, TrackKind::Video, true),
+            track(2, TrackKind::Audio, true),
+        ];
+        let mut state = PlayerState::default();
+        assert!(
+            state.apply(&PlayerEvent::TracksChanged(tracks.clone())),
+            "the first list is a change"
+        );
+        assert!(
+            !state.apply(&PlayerEvent::TracksChanged(tracks.clone())),
+            "mpv re-sends track-list freely; an identical list is no repaint"
+        );
+
+        let mut changed = tracks;
+        changed[1].selected = false;
+        assert!(
+            state.apply(&PlayerEvent::TracksChanged(changed)),
+            "a selection change is a visible change"
+        );
     }
 
     #[test]

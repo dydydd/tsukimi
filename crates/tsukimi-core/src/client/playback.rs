@@ -159,7 +159,15 @@ impl JellyfinClient {
 
         let profile: serde_json::Value = serde_json::from_str(DEVICE_PROFILE)
             .map_err(|error| Error::Other(format!("device profile is not valid JSON: {error}")))?;
-        self.post(&path, &query, &profile).await
+        let mut info: PlaybackInfo = self.post(&path, &query, &profile).await?;
+        // A version's MediaSourceId can differ from the library item. Jellyfin
+        // expects the latter in the stream path even when ItemId was omitted.
+        for source in &mut info.media_sources {
+            if source.item_id.as_deref().is_none_or(str::is_empty) {
+                source.item_id = Some(id.to_owned());
+            }
+        }
+        Ok(info)
     }
 
     /// `GET MediaSegments/{id}` — intro/outro markers for the skip button.
@@ -228,7 +236,8 @@ impl JellyfinClient {
         &self, source: &MediaSource, play_session_id: Option<&str>,
     ) -> Result<StreamUrl> {
         if let Some(path) = source.path.as_deref()
-            && url::Url::parse(path).is_ok()
+            && let Ok(url) = url::Url::parse(path)
+            && matches!(url.scheme(), "http" | "https")
         {
             return Ok(StreamUrl {
                 url: path.to_string(),

@@ -57,6 +57,7 @@ crates/tsukimi-ui/src/library/widgets.rs
 crates/tsukimi-ui/src/media/danmaku.rs
 crates/tsukimi-ui/src/media/danmaku_overlay.rs
 crates/tsukimi-ui/src/media/danmaku_search.rs
+crates/tsukimi-ui/src/media/mini_player.rs
 crates/tsukimi-ui/src/media/mod.rs
 crates/tsukimi-ui/src/media/now_playing.rs
 crates/tsukimi-ui/src/media/player.rs

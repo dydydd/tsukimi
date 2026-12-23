@@ -23,7 +23,7 @@
 //!                                                        │
 //!                               pump(), on the UI thread, every 100 ms
 //!                                                        ▼
-//!                     PlayerView::open · RootView::set_player_bar · publish_playback
+//!                     PlayerView::open · RootView::set_player · publish_playback
 //! ```
 //!
 //! `std::sync::mpsc::Sender` is `Send + Sync`, so the closure the library holds is
@@ -42,9 +42,19 @@
 //! audio core for `Audio` items. Costs nothing until something plays, which matters
 //! because each core spawns two threads.
 //!
-//! Both cores render into the same bottom bar. For an audio item the surface stays
+//! Both cores drive the same pair of views. For an audio item the surface stays
 //! black (no frames are produced) while the controls, seek bar and position come
 //! from the same [`PlayerState`] fold.
+//!
+//! # Two views, one stream
+//!
+//! Opening a stream installs [`PlayerViews`] — the full-window [`PlayerView`] and
+//! the minimised [`MiniPlayer`] — and sets [`PlayerChrome`] to expanded, because
+//! pressing Play means "show me the film". [`PlayerChrome`] is the only thing
+//! that changes when the user minimises or expands: the stream is never reopened,
+//! the poll loops keep running, and the window mounts whichever view the chrome
+//! names. Stopping removes both and collapses the chrome, so nothing is left on
+//! screen for a stream that is gone.
 //!
 //! # Where the full-page audio view went
 //!
@@ -53,6 +63,8 @@
 //! is constructed by the shipped binary rather than only by tests) and exposes it
 //! through [`PlaybackService::now_playing`]; mounting it over another agent's
 //! content slot would be this module reaching into an area it does not own.
+
+mod progress;
 
 use std::{
     sync::{
@@ -74,6 +86,10 @@ use gpui::{
     UpdateGlobal as _,
 };
 use tsukimi_core::{
+    client::image::{
+        ImageOptions,
+        ImageSource,
+    },
     models::MediaItem,
     settings::SettingsHandle,
 };
@@ -92,6 +108,7 @@ use crate::{
     },
     media::{
         DanmakuStyle,
+        mini_player::MiniPlayer,
         now_playing::{
             NowPlaying,
             QueueEntry,
@@ -100,7 +117,10 @@ use crate::{
             PlayerOptions,
             danmaku_style,
         },
-        player::PlayerView,
+        player::{
+            PlayerView,
+            PlaylistEntry,
+        },
         transport::PlayerState,
     },
     mpris_host::{
@@ -144,12 +164,69 @@ enum Job {
 /// lock safe to take from the UI thread while the desktop thread reads it.
 type PlayerSlot = Arc<Mutex<Option<Arc<MpvPlayer>>>>;
 
-/// Installs a view into the window's player-bar slot.
+/// The pair of views the window mounts for one stream.
+///
+/// Both exist for the lifetime of the stream and the window chooses which one is
+/// on screen ([`PlayerChrome`]); the stream itself never restarts when that
+/// choice changes.
+pub struct PlayerViews {
+    /// The full-window player: picture, danmaku and overlay controls.
+    pub player: Entity<PlayerView>,
+    /// The minimised bar shown while the user is browsing.
+    pub mini: Entity<MiniPlayer>,
+}
+
+/// Installs — or, with `None`, removes — the player views in the window.
 ///
 /// Deliberately not `Send`: it is only ever called from the UI thread, and
 /// `RootView` holds non-`Send` GPUI handles. The service is an `App` global, which
 /// requires `'static` but not `Send`.
-type BarSink = Arc<dyn Fn(gpui::AnyView, &mut App)>;
+type BarSink = Arc<dyn Fn(Option<PlayerViews>, &mut App)>;
+
+/// Which of the two player views the window is showing.
+///
+/// A global rather than a field on either view because three places need it and
+/// none of them owns the others: the service sets it when a stream opens, the
+/// full player clears it when the user minimises, and the minimised bar sets it
+/// when the user expands. The window observes it and mounts whichever view it
+/// names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayerChrome {
+    /// `true` while the full-window player is on screen.
+    pub expanded: bool,
+}
+
+impl Global for PlayerChrome {}
+
+impl PlayerChrome {
+    /// Whether the full player is on screen. Absent means "no player has ever
+    /// opened", which is the same answer as minimised.
+    pub fn is_expanded(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .map(|chrome| chrome.expanded)
+            .unwrap_or(false)
+    }
+
+    /// Moves the player between the full window and the minimised bar.
+    pub fn set_expanded(expanded: bool, cx: &mut App) {
+        if Self::is_expanded(cx) == expanded {
+            return;
+        }
+        cx.set_global(Self { expanded });
+    }
+}
+
+/// Queues a stop, the way the minimised bar's close button does.
+///
+/// A free function because the bar must not need the service's type to dismiss
+/// itself, and because stopping is a job on the service's queue — never something
+/// a view does to a core directly, which would leave the service still holding a
+/// view for a stream that is gone.
+pub fn request_stop(cx: &mut App) {
+    if let Some(service) = cx.try_global::<PlaybackService>() {
+        service.stop();
+    }
+}
 
 /// The service's state. Lives in an `App` global, so it is only ever touched from
 /// the UI thread.
@@ -164,7 +241,7 @@ pub struct PlaybackService {
     /// Whichever core most recently played: what MPRIS drives, and what a later
     /// command should target.
     current: PlayerSlot,
-    /// How a view reaches the window's player-bar slot.
+    /// How the views reach the window's player slot.
     ///
     /// A closure rather than the `RootView` type: the service then needs no
     /// knowledge of the window, `window.rs` keeps the coupling, and a test can
@@ -173,6 +250,8 @@ pub struct PlaybackService {
     /// The bar's current view. A fresh entity per track: reusing one would call
     /// `start_polling` again and leave two loops on one player.
     view: Option<Entity<PlayerView>>,
+    /// The minimised bar for the same stream, built alongside [`Self::view`].
+    mini: Option<Entity<MiniPlayer>>,
     /// The full-page audio view, built but not mounted; see the module docs.
     now_playing: Option<Entity<NowPlaying>>,
     /// Labels for the current track.
@@ -181,6 +260,7 @@ pub struct PlaybackService {
     last_error: Option<String>,
     /// The stream handed to mpv that has not yet been confirmed loaded.
     pending: Option<Pending>,
+    progress: Option<progress::Progress>,
 }
 
 impl Global for PlaybackService {}
@@ -197,10 +277,12 @@ impl PlaybackService {
             current: empty_slot(),
             bar_sink: Arc::new(Mutex::new(None)),
             view: None,
+            mini: None,
             now_playing: None,
             meta: None,
             last_error: None,
             pending: None,
+            progress: None,
         }
     }
 
@@ -238,6 +320,11 @@ impl PlaybackService {
         self.view.clone()
     }
 
+    /// The minimised bar, once something has played.
+    pub fn mini(&self) -> Option<Entity<MiniPlayer>> {
+        self.mini.clone()
+    }
+
     /// Stops the current core, through the same queue a play request takes.
     pub fn stop(&self) {
         let _ = self.sender.send(Job::Stop);
@@ -253,6 +340,9 @@ impl PlaybackService {
 
         while let Ok(job) = self.jobs.try_recv() {
             worked = true;
+            if let (Some(progress), Some(view)) = (self.progress.take(), &self.view) {
+                progress.finish(view.read(cx).state());
+            }
             match job {
                 Job::Open(request) => self.open(*request, cx),
                 Job::Stop => {
@@ -260,11 +350,22 @@ impl PlaybackService {
                         let _ = player.stop();
                     }
                     self.meta = None;
+                    self.pending = None;
+                    // Nothing is playing, so nothing should stay on screen: the
+                    // window drops both views and the chrome collapses, which is
+                    // what makes the bar's close button actually close.
+                    self.view = None;
+                    self.mini = None;
+                    self.mount(None, cx);
+                    PlayerChrome::set_expanded(false, cx);
                 }
             }
         }
 
         self.supervise(cx);
+        if let (Some(progress), Some(view)) = (&mut self.progress, &self.view) {
+            progress.sample(view.read(cx).state());
+        }
         self.publish(cx);
         worked
     }
@@ -366,19 +467,133 @@ impl PlaybackService {
         }
 
         let title = display_title(&request.item);
+        // The second line under the player's title: for a song the artist, for an
+        // episode its series. `track_meta` already computes both for MPRIS, so the
+        // player reads the same strings rather than a second derivation.
+        let meta = track_meta(&request.item);
+        let subtitle = if audio_only {
+            meta.artist.first().cloned().or_else(|| meta.album.clone())
+        } else {
+            request.item.series_name.clone()
+        };
+        let seek_back = settings.video.seek_backward_step;
+        let seek_forward = settings.video.seek_forward_step;
+        let playlist_image_client = request.client.clone();
+        let playlist_entries: Vec<PlaylistEntry> = request
+            .playlist
+            .iter()
+            .map(|item| {
+                let mut entry = PlaylistEntry::new(display_title(item));
+                entry.overview = item.overview.clone();
+                entry.date = item
+                    .premiere_date
+                    .map(|date| date.format("%Y-%m-%d").to_string());
+                if let (Some(client), Some(tag)) = (
+                    playlist_image_client.as_ref(),
+                    item.primary_image_tag.as_deref(),
+                ) && let Ok(url) = client.image_url_with_token(
+                    &ImageSource::thumb(item.id.clone()),
+                    &ImageOptions::thumb(),
+                    Some(tag),
+                ) {
+                    entry.thumbnail = Some(url);
+                }
+                if let Some(index) = item.index_number {
+                    entry = entry
+                        .with_subtitle(t_fmt("Episode {index}", &[("index", &index.to_string())]));
+                }
+                if let Some(seconds) = item.run_time_ticks.map(|ticks| ticks as f64 / 10_000_000.0)
+                {
+                    entry = entry.with_duration(seconds);
+                }
+                entry
+            })
+            .collect();
+        let playlist_items = request.playlist.clone();
+        let playlist_index = request.playlist_index;
+        let playlist_client = request.client.clone();
+        let playlist_subtitle = request.subtitle_stream_index;
         let player_for_view = Arc::clone(&player);
         let player_for_pending = Arc::clone(&player);
         let view_title = title.clone();
+        let view_subtitle = subtitle.clone();
+        // The advanced-settings page writes its bound rows back through the same
+        // handle the Settings screen uses; an absent handle (tests, an
+        // uninstalled service) simply means no persistence.
+        let view_settings = self.settings.clone();
         let view = cx.new(move |_cx| {
-            let mut view = PlayerView::new(player_for_view, theme, danmaku);
+            let mut view = PlayerView::new(Arc::clone(&player_for_view), theme, danmaku);
+            view.set_settings_handle(view_settings);
             view.set_title(view_title);
+            if let Some(subtitle) = view_subtitle {
+                view.set_subtitle(subtitle);
+            }
+            // The legacy player had two steps and so does this one; the settings
+            // screen edits them separately.
+            view.set_seek_steps(seek_back, seek_forward);
+            view.set_playlist(playlist_entries, playlist_index);
+            view.set_end_action(settings.playback.action_after_video_end);
+            view.set_cache_speed(
+                player_for_view
+                    .property("cache-speed", PropertyValueType::Int)
+                    .ok(),
+            );
+            view.set_hide_cache_speed(!settings.video.show_buffer_speed);
+            if let Some(client) = playlist_client
+                && !playlist_items.is_empty()
+            {
+                view.set_playlist_callback(move |index, cx| {
+                    let queue = playlist_items.clone();
+                    let Some(item) = queue.get(index).cloned() else {
+                        return;
+                    };
+                    let client = client.clone();
+                    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                        let result = crate::library::data::request(async move {
+                            playback::negotiate_with(
+                                client,
+                                &item,
+                                0.0,
+                                None,
+                                playlist_subtitle,
+                                queue,
+                            )
+                            .await
+                        })
+                        .await;
+                        let _ = cx.update(|_cx| match result {
+                            Ok(request) => {
+                                // Queue through the process handoff. This callback
+                                // never calls `open` directly, avoiding a mutable
+                                // service borrow recursively replacing its view.
+                                playback::play(request);
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "playlist item negotiation failed")
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            }
             view
         });
+        let player_for_mini = Arc::clone(&player);
+        let mini_title = title.clone();
+        let mini_subtitle = subtitle.clone();
+        let mini = cx.new(move |cx| {
+            let mut mini = MiniPlayer::new(player_for_mini, mini_title, theme, cx);
+            if let Some(subtitle) = mini_subtitle {
+                mini.set_subtitle(subtitle);
+            }
+            mini
+        });
         self.view = Some(view.clone());
+        self.mini = Some(mini.clone());
 
         self.build_audio_page(&player, &request.item, audio_only, theme, cx);
 
-        self.meta = Some(track_meta(&request.item));
+        self.meta = Some(meta);
         self.last_error = None;
         self.pending = Some(Pending {
             player: player_for_pending,
@@ -386,11 +601,24 @@ impl PlaybackService {
             opened_at: Instant::now(),
         });
 
-        self.mount(&view, cx);
+        // Playing is the thing the user just asked for, so it takes the window:
+        // the library stays mounted underneath and comes back on minimise.
+        PlayerChrome::set_expanded(true, cx);
+        self.mount(
+            Some(PlayerViews {
+                player: view.clone(),
+                mini,
+            }),
+            cx,
+        );
 
+        self.progress = progress::Progress::new(&request, &self.settings);
         let url = request.url.clone();
         let start = request.start_seconds;
-        view.update(cx, |view, cx| view.open(&url, start, cx));
+        let subtitle_url = request.subtitle_url.clone();
+        view.update(cx, |view, cx| {
+            view.open_with_subtitle(&url, start, subtitle_url.as_deref(), cx)
+        });
 
         // A seek, not a position tick: the playhead jumped to `start_seconds`.
         mpris_host::publish_seek(request.start_seconds);
@@ -425,7 +653,7 @@ impl PlaybackService {
         self.now_playing = Some(page);
     }
 
-    /// Registers how a view reaches the window's player-bar slot.
+    /// Registers how the views reach the window's player slot.
     ///
     /// Replaces any previous sink, which is what makes re-opening the main window
     /// work: the new window's root becomes the target.
@@ -435,40 +663,50 @@ impl PlaybackService {
         }
     }
 
-    /// Installs a view into the window's player-bar slot.
+    /// Installs the player views into the window, or removes them with `None`.
     ///
-    /// The bar is `None` until this runs, which is exactly the placeholder the
-    /// window renders today, so a missing sink is loud rather than silent.
-    fn mount(&self, view: &Entity<PlayerView>, cx: &mut App) {
+    /// The sink is `None` until the window attaches one, so a missing sink is loud
+    /// rather than silent: a play request must never appear to do nothing.
+    fn mount(&self, views: Option<PlayerViews>, cx: &mut App) {
         let sink = self.bar_sink.lock().ok().and_then(|slot| slot.clone());
         let Some(sink) = sink else {
-            tracing::warn!("no player-bar sink attached; the player view has nowhere to go");
+            tracing::warn!("no player sink attached; the player views have nowhere to go");
             return;
         };
-        sink(view.clone().into(), cx);
+        sink(views, cx);
     }
 
-    /// Installs a bar that only reports a startup failure.
+    /// Installs a pair of views that only report a startup failure.
     ///
     /// Records the message on the service as well as in the view: a screen that
     /// asks [`PlaybackService::last_error`] must see the same reason the bar shows.
+    /// The failure stays minimised — a full-window error pane over a library the
+    /// user was browsing is a worse answer than a bar that says what went wrong
+    /// and can be dismissed.
     fn show_failure(&mut self, message: String, theme: Theme, danmaku: DanmakuStyle, cx: &mut App) {
+        self.progress = None;
         self.last_error = Some(message.clone());
+        let bar_message = message.clone();
         let view = cx.new(|_cx| PlayerView::failed(message, theme, danmaku));
+        let mini = cx.new(|_cx| MiniPlayer::failed(bar_message, theme));
         self.view = Some(view.clone());
-        self.mount(&view, cx);
+        self.mini = Some(mini.clone());
+        PlayerChrome::set_expanded(false, cx);
+        self.mount(Some(PlayerViews { player: view, mini }), cx);
     }
 
     /// Pushes the current state to MPRIS.
     ///
-    /// The view's fold is the truthful source and costs one clone per tick; with no
-    /// view yet (a failed start, or before the first play) nothing is published,
-    /// which leaves the snapshot at its default and correctly reports `Stopped`.
+    /// The view's fold is the truthful source and costs one clone per tick. With no
+    /// view — before the first play, after a failed start, or after a stop removed
+    /// it — a default state is published instead, which is what makes a dismissed
+    /// stream report `Stopped` rather than leaving the desktop on the last thing it
+    /// saw. The bridge diffs, so an unchanged idle snapshot costs nothing.
     fn publish(&self, cx: &App) {
-        let Some(view) = self.view.as_ref() else {
-            return;
+        let state = match self.view.as_ref() {
+            Some(view) => view.read(cx).state().clone(),
+            None => PlayerState::default(),
         };
-        let state: PlayerState = view.read(cx).state().clone();
         mpris_host::publish_playback(&state, self.meta.as_ref());
     }
 }
@@ -485,11 +723,14 @@ pub fn attach_root(root: &Entity<RootView>, cx: &mut App) {
     // A weak handle: the service must never be the reason a closed window stays
     // alive.
     let weak = root.downgrade();
-    let sink: BarSink = Arc::new(move |view, cx| {
-        if weak
-            .update(cx, |root, cx| root.set_player_bar(view, cx))
-            .is_err()
-        {
+    let sink: BarSink = Arc::new(move |views, cx| {
+        let updated = match views {
+            Some(views) => weak.update(cx, |root, cx| {
+                root.set_player(views.player, views.mini, cx);
+            }),
+            None => weak.update(cx, |root, cx| root.clear_player(cx)),
+        };
+        if updated.is_err() {
             tracing::warn!("the window root is gone; the player view was dropped");
         }
     });
@@ -815,16 +1056,21 @@ mod tests {
         }
     }
 
-    fn request(url: &str) -> PlayRequest {
+    pub(super) fn request(url: &str) -> PlayRequest {
         PlayRequest {
             item: item("Movie"),
             url: url.into(),
             back: Back::default(),
             start_seconds: 0.0,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            client: None,
+            subtitle_stream_index: None,
+            subtitle_url: None,
         }
     }
 
-    fn settings() -> SettingsHandle {
+    pub(super) fn settings() -> SettingsHandle {
         SettingsHandle::new(Settings::default(), "/nonexistent/settings.toml")
     }
 
@@ -1228,31 +1474,39 @@ mod gpui_tests {
     const SYNTHETIC_VIDEO: &str =
         "av://lavfi:color=c=green:s=64x64:r=5:d=8,drawbox=w=64:h=32:color=red:t=fill";
 
-    /// The bar slot, as `RootView` exposes it.
+    /// The player slot, as `RootView` exposes it.
     ///
     /// A `RootView` needs a window, a focus handle and an appearance watch, none of
     /// which these tests need. What they do need is the same contract
-    /// (`set_player_bar` fills a slot that starts `None`), so the sink records into
-    /// this instead — the production sink passes the view to the real
-    /// `RootView::set_player_bar`, and the assertion is on what arrived.
+    /// (`set_player` fills a slot that starts `None`, `clear_player` empties it), so
+    /// the sink records into this instead — the production sink passes the views to
+    /// the real `RootView`, and the assertion is on what arrived.
     #[derive(Default)]
     struct BarCell {
         view: Option<gpui::Entity<PlayerView>>,
+        mini: Option<gpui::Entity<MiniPlayer>>,
     }
 
     impl BarCell {
         fn is_empty(&self) -> bool {
-            self.view.is_none()
+            self.view.is_none() && self.mini.is_none()
         }
     }
 
     fn bar_sink(cell: &Entity<BarCell>) -> BarSink {
         let weak = cell.downgrade();
-        Arc::new(move |view: gpui::AnyView, cx: &mut App| {
-            let view = view
-                .downcast::<PlayerView>()
-                .expect("the bar slot only ever receives the player view");
-            weak.update(cx, |cell, _| cell.view = Some(view)).ok();
+        Arc::new(move |views: Option<PlayerViews>, cx: &mut App| {
+            weak.update(cx, |cell, _| match views {
+                Some(views) => {
+                    cell.view = Some(views.player);
+                    cell.mini = Some(views.mini);
+                }
+                None => {
+                    cell.view = None;
+                    cell.mini = None;
+                }
+            })
+            .ok();
         })
     }
 
@@ -1267,6 +1521,11 @@ mod gpui_tests {
             url: SYNTHETIC_VIDEO.into(),
             back: tsukimi_core::models::Back::default(),
             start_seconds: 0.0,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            client: None,
+            subtitle_stream_index: None,
+            subtitle_url: None,
         }
     }
 
@@ -1358,7 +1617,7 @@ mod gpui_tests {
         // Drive the view's own intake here instead of waiting for its 60 Hz timer,
         // which a test app does not run. `poll_frame` and `drain_events` are the
         // shipped methods the timer calls.
-        let player = service.current_player().expect("a core exists");
+        service.current_player().expect("a core exists");
         let mut loaded = false;
         for _ in 0..400 {
             cx.update(|cx| {
@@ -1413,12 +1672,76 @@ mod gpui_tests {
         let state = cx.update(|cx| view.read(cx).state().clone());
         assert!(state.error.is_some(), "the failure must be visible");
         assert!(!state.loading, "a failed start is not still loading");
+        // The failure stays minimised: a full-window error pane over a library
+        // the user was browsing is a worse answer than a dismissible bar.
+        assert!(
+            !cx.update(|cx| PlayerChrome::is_expanded(cx)),
+            "a failed start must not take the window"
+        );
+        let mini = cx
+            .update(|cx| cell.read(cx).mini.clone())
+            .expect("a failed start must fill the minimised bar too");
+        assert!(cx.update(|cx| mini.read(cx).is_failed()));
+        assert_eq!(
+            cx.update(|cx| mini.read(cx).state().error.clone())
+                .as_deref(),
+            Some("mpv initialisation failed: test")
+        );
         assert_eq!(
             service.last_error(),
             Some("mpv initialisation failed: test")
         );
         // No core was created, so a retry does not face a half-built player.
         assert!(service.current_player().is_none());
+    }
+
+    /// Opening takes the window; stopping takes it back.
+    ///
+    /// The two states are the whole point of the player redesign — a stream that
+    /// plays in a full window and then leaves nothing behind when it is dismissed —
+    /// so both halves are asserted through the shipped path: the library's
+    /// `playback::play` handoff for the first, `PlaybackService::stop` and one
+    /// `pump` for the second.
+    #[gpui::test]
+    fn opening_expands_the_player_and_stopping_removes_it(cx: &mut TestAppContext) {
+        let _serial = serial();
+        let (cell, mut service) = harness(cx);
+
+        assert!(
+            !cx.update(|cx| PlayerChrome::is_expanded(cx)),
+            "nothing has played yet"
+        );
+
+        assert!(playback::play(request()), "the handler must accept it");
+        assert!(cx.update(|cx| service.pump(cx)), "the request must apply");
+
+        assert!(
+            cx.update(|cx| PlayerChrome::is_expanded(cx)),
+            "pressing Play must take the window"
+        );
+        let mini = service.mini().expect("the minimised bar is built");
+        assert_eq!(
+            cx.update(|cx| mini.read(cx).title().map(str::to_owned)),
+            Some("Synthetic".to_owned()),
+            "the bar names what is playing"
+        );
+
+        // The bar's close button and MPRIS's Stop end in the same place.
+        service.stop();
+        assert!(
+            cx.update(|cx| service.pump(cx)),
+            "the stop job must be applied"
+        );
+
+        assert!(
+            cx.update(|cx| cell.read(cx).is_empty()),
+            "stopping must remove both views from the window"
+        );
+        assert!(
+            !cx.update(|cx| PlayerChrome::is_expanded(cx)),
+            "stopping must collapse the chrome"
+        );
+        assert!(service.view().is_none() && service.mini().is_none());
     }
 
     /// A decoded frame reaches GPUI's **paint** path, not merely the frame sink.
@@ -1576,6 +1899,11 @@ mod gpui_tests {
             url: SYNTHETIC_VIDEO.into(),
             back: tsukimi_core::models::Back::default(),
             start_seconds: 0.0,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            client: None,
+            subtitle_stream_index: None,
+            subtitle_url: None,
         });
         assert!(dispatched, "the handler must accept the request");
         let worked = cx.update(|cx| service.pump(cx));

@@ -1,25 +1,28 @@
 //! Colour tokens for the GPUI frontend.
 //!
-//! This replaces `adw::StyleManager`. Two things are different from the GTK
-//! build and both matter to callers:
+//! Two grounds, one set of semantic tokens: a deep ink blue-grey for dark mode
+//! and a mist grey for light mode. Both are defined here, and every widget
+//! reads a role rather than a literal, so neither mode can drift from the other.
+//! The user's chosen accent (lavender by default) sits on top of both.
 //!
-//! * The palette is a value, not a singleton. It is installed as a GPUI
-//!   [`Global`], so any view reads it as `Theme::current(cx)` without the
-//!   constructor threading of the libadwaita days. A view that needs to repaint
-//!   when the palette changes calls `cx.observe_global::<Theme>(..)`.
-//! * Dark mode is resolved once per render from the *window's* appearance, which
-//!   on Wayland and X11 `gpui_platform_linux` feeds from the XDG Settings Portal
-//!   (`org.freedesktop.appearance color-scheme`, see
-//!   `gpui_platform_linux-0.3.0/src/linux/xdg_desktop_portal.rs`). That is the
-//!   same source `StyleManager` used, so a desktop theme flip still reaches us
-//!   without a new dependency.
+//! The palette is installed as a GPUI [`Global`], so any view reads it as
+//! `Theme::current(cx)` without constructor threading. A view that needs to
+//! repaint when the palette changes calls `cx.observe_global::<Theme>(..)`.
+//!
+//! Dark mode is resolved once per render from the *window's* appearance, which
+//! on Wayland and X11 `gpui_platform_linux` feeds from the XDG Settings Portal
+//! (`org.freedesktop.appearance color-scheme`, see
+//! `gpui_platform_linux-0.3.0/src/linux/xdg_desktop_portal.rs`), so a desktop
+//! theme flip still reaches us without a new dependency.
 
 use gpui::{
     App,
+    Context,
     Global,
     Hsla,
     Rgba,
     SharedString,
+    Subscription,
     WindowAppearance,
     rgb,
     rgba,
@@ -28,7 +31,11 @@ use std::time::Duration;
 use tsukimi_core::settings::ThemeSettings;
 
 /// Default accent, kept from the GTK build.
-pub const DEFAULT_ACCENT: &str = "#3584e4";
+///
+/// The legacy theme used this lavender rather than libadwaita's blue, and the
+/// GTK screenshots this port is matched against show it on every suggested
+/// action button.
+pub const DEFAULT_ACCENT: &str = "#AEB5FA";
 
 // ---------------------------------------------------------------------------
 // Layout, radius and motion constants
@@ -62,6 +69,43 @@ pub const RADIUS_PANEL: f32 = 20.0;
 /// Pills are fully rounded: half of any sane height is smaller than 999, so the
 /// radius clips to a semicircle and the shape never has to be computed.
 pub const RADIUS_PILL: f32 = 999.0;
+
+/// The page gutter: the space between a full-bleed band (a hero, a rail) and
+/// the window edge.
+///
+/// One number for every screen. Screens that used to each pick their own
+/// padding (`p_4` here, `px(32)` there) are why the browsing pages did not line
+/// up with each other.
+pub const PAGE_GUTTER: f32 = 32.0;
+
+/// The widest a page's content column may get.
+///
+/// Artwork rails may run to the gutter at any window width; text, toolbars and
+/// metadata stop here, so a maximised window does not stretch a toolbar's two
+/// buttons to opposite ends of a 2560 px display.
+pub const CONTENT_MAX_WIDTH: f32 = 1680.0;
+
+/// The widest a reading or form column may get.
+///
+/// Settings, account screens and dialog bodies use this. Beyond it the eye has
+/// to travel too far from a label to its control.
+pub const READING_MAX_WIDTH: f32 = 920.0;
+
+/// Height of the home hero band.
+pub const HOME_HERO_HEIGHT: f32 = 440.0;
+
+/// Height of the home hero when the featured item has no backdrop.
+///
+/// Without artwork to fill it, the full band is a third of a window of empty
+/// gradient. The shorter band keeps the page's first screen about the title
+/// rather than about the space above it.
+pub const HOME_HERO_HEIGHT_COMPACT: f32 = 320.0;
+
+/// Height of the detail page's backdrop band.
+pub const DETAIL_HERO_HEIGHT: f32 = 460.0;
+
+/// Height of the detail hero when the item has no backdrop.
+pub const DETAIL_HERO_HEIGHT_COMPACT: f32 = 340.0;
 
 /// DESIGN.md §10.1 motion durations.
 ///
@@ -114,12 +158,12 @@ pub fn poster_column_cap(available_width: f32) -> usize {
     }
 }
 
-/// The cinematic palette from `docs/design/DESIGN.md` §2.1.
+/// The dark palette.
 ///
-/// Kept as a separate constant set rather than folded into [`Theme::dark`] so the
-/// design document and the code can be compared line by line. The redesign
-/// replaced a neutral-grey palette with these near-black surfaces, because a
-/// neutral grey competes with poster artwork while `#09090B` recedes behind it.
+/// The ground is a deep ink blue-grey rather than pure black: artwork is the
+/// only saturated thing on the page, and a blue-grey ground lets a poster's
+/// edges read without a border on every card. The accent is the legacy lavender,
+/// kept because it is the one colour a user recognises from the GTK build.
 pub mod tokens {
     use gpui::{
         Hsla,
@@ -127,39 +171,59 @@ pub mod tokens {
         rgba,
     };
 
-    /// Main application background.
-    pub const BACKGROUND: u32 = 0x09090b;
-    /// Secondary surfaces.
-    pub const BACKGROUND_SECONDARY: u32 = 0x111114;
-    /// Cards and panels.
-    pub const SURFACE: u32 = 0x18181b;
+    /// View background: the deep ink blue-grey page.
+    pub const BACKGROUND: u32 = 0x101319;
+    /// Header bars and other raised chrome.
+    pub const BACKGROUND_SECONDARY: u32 = 0x161a22;
+    /// Cards, placeholder tiles and recessed panels.
+    pub const SURFACE: u32 = 0x191d26;
     /// Dialogs and popovers.
-    pub const SURFACE_ELEVATED: u32 = 0x222226;
+    pub const SURFACE_ELEVATED: u32 = 0x222833;
     /// Hover states.
-    pub const SURFACE_HOVER: u32 = 0x2b2b30;
+    pub const SURFACE_HOVER: u32 = 0x2a3140;
     /// Active states.
-    pub const SURFACE_ACTIVE: u32 = 0x34343a;
+    pub const SURFACE_ACTIVE: u32 = 0x333b4c;
 
     /// Primary text.
-    pub const TEXT_PRIMARY: u32 = 0xfafafa;
+    pub const TEXT_PRIMARY: u32 = 0xf4f6fa;
     /// Secondary text.
-    pub const TEXT_SECONDARY: u32 = 0xa1a1aa;
+    pub const TEXT_SECONDARY: u32 = 0xaeb7c6;
     /// Supporting information.
-    pub const TEXT_TERTIARY: u32 = 0x71717a;
+    pub const TEXT_TERTIARY: u32 = 0x7f8998;
     /// Disabled elements.
-    pub const TEXT_DISABLED: u32 = 0x52525b;
+    pub const TEXT_DISABLED: u32 = 0x5a6371;
 
-    /// Primary interactive elements. Deliberately near-white, not a saturated
-    /// hue: the artwork supplies the colour in this design.
-    pub const ACCENT: u32 = 0xe5e5e5;
+    /// Primary interactive elements: the legacy lavender accent.
+    pub const ACCENT: u32 = 0xaeb5fa;
     /// Hover emphasis.
-    pub const ACCENT_HOVER: u32 = 0xffffff;
+    pub const ACCENT_HOVER: u32 = 0xc6cbff;
     /// Successful operations.
-    pub const SUCCESS: u32 = 0x22c55e;
+    pub const SUCCESS: u32 = 0x3fbf8f;
     /// Warnings.
-    pub const WARNING: u32 = 0xf59e0b;
+    pub const WARNING: u32 = 0xe0a93b;
     /// Errors and destructive actions.
-    pub const DANGER: u32 = 0xef4444;
+    pub const DANGER: u32 = 0xf0706b;
+
+    /// The light palette, which DESIGN.md calls the mist-grey ground.
+    ///
+    /// It is defined beside the dark one so the two are edited together: a
+    /// token that only one mode redefines is how the light theme drifts.
+    pub mod light {
+        /// Page background: the mist grey.
+        pub const BACKGROUND: u32 = 0xf6f7fa;
+        /// Raised chrome and recessed bands.
+        pub const BACKGROUND_SECONDARY: u32 = 0xeff1f5;
+        /// Cards, placeholder tiles and recessed panels.
+        pub const SURFACE: u32 = 0xe9ecf2;
+
+        /// Primary text.
+        pub const TEXT_PRIMARY: u32 = 0x171a20;
+
+        /// Errors and destructive actions.
+        pub const DANGER: u32 = 0xd94f45;
+        /// Warnings.
+        pub const WARNING: u32 = 0xa06a00;
+    }
 
     /// Convert a `0xRRGGBB` token to a colour.
     pub fn color(value: u32) -> Hsla {
@@ -169,6 +233,11 @@ pub mod tokens {
     /// A translucent white wash, for hover affordances over artwork.
     pub fn wash(alpha: u8) -> Hsla {
         rgba(0xffffff00 | u32::from(alpha)).into()
+    }
+
+    /// A translucent black wash, for light-mode hover and borders.
+    pub fn ink(alpha: u8) -> Hsla {
+        rgba(u32::from(alpha)).into()
     }
 }
 
@@ -374,6 +443,22 @@ impl Theme {
         cx.set_global(theme);
     }
 
+    /// Keeps a view's cached palette in sync and requests a repaint on change.
+    pub(crate) fn observe<T: 'static>(
+        cx: &mut Context<T>, apply: impl Fn(&mut T, &Theme) + 'static,
+    ) -> Subscription {
+        cx.observe_global::<Theme>(move |view, cx| {
+            apply(view, Theme::current(cx));
+            cx.notify();
+        })
+    }
+
+    /// Requests a repaint on palette change for a view that reads the global
+    /// during each render rather than caching it.
+    pub(crate) fn observe_repaint<T: 'static>(cx: &mut Context<T>) -> Subscription {
+        Self::observe(cx, |_, _| {})
+    }
+
     /// The palette for `mode`, with the built-in accent.
     pub fn for_mode(mode: Mode) -> Self {
         match mode {
@@ -398,8 +483,8 @@ impl Theme {
     fn dark() -> Self {
         use tokens as t;
 
-        // The design's accent is near-white, so `on_accent` has to be dark rather
-        // than white: a filled accent button carries dark text in this palette.
+        // The legacy accent is a light lavender, so a filled accent button carries
+        // dark text (libadwaita's own default is the same shape).
         let accent = t::color(t::ACCENT);
         let background = t::color(t::BACKGROUND);
         Self {
@@ -415,55 +500,52 @@ impl Theme {
             text_muted: t::color(t::TEXT_SECONDARY),
             text_tertiary: t::color(t::TEXT_TERTIARY),
             text_disabled: t::color(t::TEXT_DISABLED),
-            border: t::wash(0x14),
+            border: t::wash(0x24),
             accent,
             accent_hover: t::color(t::ACCENT_HOVER),
-            on_accent: t::color(t::BACKGROUND),
+            on_accent: t::color(0x1e1e1e),
             success: t::color(t::SUCCESS),
             warning: t::color(t::WARNING),
             hover_overlay: t::wash(0x14),
-            // Selection is a neutral lift, not a coloured wash: the accent here is
-            // white, and a white overlay at low alpha is the "selected" signal.
-            selected_overlay: t::wash(0x24),
+            // Adwaita marks selection with the accent at low alpha.
+            selected_overlay: accent.opacity(0.28),
             danger: t::color(t::DANGER),
-            image_placeholder: t::color(t::SURFACE_HOVER),
-            // Heavier than `surface` in dark mode: the ambient shadow is the only
-            // cue that a floating bar sits above the page.
+            image_placeholder: t::color(t::SURFACE),
+            // Heavier than `surface`: the ambient shadow is the only cue that a
+            // floating panel sits above the page.
             shadow: rgba(0x00000066).into(),
         }
     }
 
     fn light() -> Self {
-        // Light mode is a second-class citizen by design ("dark-first"), but it
-        // must remain legible: the same token roles, inverted.
-        let accent: Hsla = rgb(0x18181b).into();
+        // The same token roles over the mist-grey ground. Text and hairlines are
+        // translucent black rather than fixed greys, so they sit correctly on
+        // both the page and a white dialog.
+        let accent = tokens::color(tokens::ACCENT);
         Self {
             mode: Mode::Light,
-            background: rgb(0xfafafa).into(),
-            background_secondary: rgb(0xf4f4f5).into(),
-            surface: rgb(0xffffff).into(),
+            background: rgb(tokens::light::BACKGROUND).into(),
+            background_secondary: rgb(tokens::light::BACKGROUND_SECONDARY).into(),
+            surface: rgb(tokens::light::SURFACE).into(),
             surface_elevated: rgb(0xffffff).into(),
-            surface_hover: rgb(0xebebed).into(),
-            surface_active: rgb(0xdedee1).into(),
+            surface_hover: tokens::ink(0x12),
+            surface_active: tokens::ink(0x22),
             surface_raised: rgb(0xffffff).into(),
-            text: rgb(0x18181b).into(),
-            text_muted: rgb(0x52525b).into(),
-            text_tertiary: rgb(0x71717a).into(),
-            text_disabled: rgb(0xa1a1aa).into(),
-            border: rgba(0x00000014).into(),
+            text: rgb(tokens::light::TEXT_PRIMARY).into(),
+            text_muted: tokens::ink(0xb0),
+            text_tertiary: tokens::ink(0x7d),
+            text_disabled: tokens::ink(0x4d),
+            border: tokens::ink(0x1f),
             accent,
-            accent_hover: rgb(0x000000).into(),
-            on_accent: rgb(0xffffff).into(),
-            success: rgb(0x16a34a).into(),
-            warning: rgb(0xd97706).into(),
-            hover_overlay: rgba(0x0000000f).into(),
-            selected_overlay: rgba(0x0000001f).into(),
-            danger: rgb(0xdc2626).into(),
-            image_placeholder: rgb(0xe4e4e7).into(),
-            // Lighter than the dark-mode shadow, because a white page needs less
-            // contrast to read the same depth and a heavy shadow on white looks
-            // like dirt around the edges.
-            shadow: rgba(0x00000026).into(),
+            accent_hover: tokens::color(tokens::ACCENT_HOVER),
+            on_accent: rgb(0x1e1e1e).into(),
+            success: rgb(0x147d4f).into(),
+            warning: rgb(tokens::light::WARNING).into(),
+            hover_overlay: tokens::ink(0x0d),
+            selected_overlay: accent.opacity(0.18),
+            danger: rgb(tokens::light::DANGER).into(),
+            image_placeholder: rgb(0xe1e5ec).into(),
+            shadow: rgba(0x0000001f).into(),
         }
     }
 
